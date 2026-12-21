@@ -1,0 +1,135 @@
+# mcp-security-audit
+
+Zero-dependency **Node 22** CLI, ESM library, and **GitHub Action** that deterministically audits `.mcp.json` configurations and MCP `tools/list` JSON payloads against **10 security checks** — catching tool poisoning, hidden HTML/base64 payloads, missing safety annotations, missing `dry_run` guards, embedded static secrets, plain `http://` endpoints, SSRF private/metadata hosts, weak PKCE modes, wildcard OAuth scopes, and unpinned `npx` stdio packages.
+
+> **Try it live in your browser (zero backend, zero install):**  
+> **[Free MCP Security & Tool-Poisoning Scanner](https://yibai2175-ai.github.io/tools/mcp-security-scanner/)** — paste your `tools/list` JSON or `.mcp.json` directly in the browser for an instant 10-check score and remediation report.
+
+---
+
+## The 10 Security Checks
+
+| # | Check ID | Severity | Scope | What It Detects |
+| :---: | :--- | :---: | :---: | :--- |
+| 1 | `TOOL_POISONING_PHRASES` | `high` | `tools` | Hidden prompt-injection directives (`ignore previous`, `<important>`, `exfiltrate`, `system prompt`, `do not tell user`) |
+| 2 | `HIDDEN_HTML_OR_BASE64` | `high` | `tools` | HTML comments (`<!-- ... -->`), zero-width control chars, or suspicious long base64 payloads inside tool descriptions |
+| 3 | `MISSING_SAFETY_ANNOTATIONS` | `medium` | `tools` | Missing boolean `annotations.readOnlyHint` or `annotations.destructiveHint` on MCP tools |
+| 4 | `MISSING_DRY_RUN_GUARD` | `medium` | `tools` | Mutating/destructive tool names (`delete`, `create`, `update`, `post`, `send`, `drop`, `write`, `triage`, `refund`) or `destructiveHint: true` tools lacking a `dry_run` property |
+| 5 | `EMBEDDED_STATIC_SECRET` | `high` | `both` | Hardcoded API keys/tokens (OpenAI/Anthropic/Stripe/GitHub/Google/AWS key prefixes and static `Bearer` tokens), with automatic value redaction in reports |
+| 6 | `NON_HTTPS_ENDPOINT` | `high` / `low` | `config` | Plain `http://` remote MCP URLs (`high`), with an explicit `low`-severity dev note for `http://localhost` |
+| 7 | `SSRF_PRIVATE_HOST` | `high` / `low` | `config` | Loopback, RFC 1918 private, and cloud-metadata hosts (`127.0.0.1`, `169.254.169.254`, `10.x`, `192.168.x`, `172.16-31.x`, `metadata.google.internal`, `::1`) |
+| 8 | `PKCE_PLAIN_OR_NONE` | `high` | `config` | Weak/disabled PKCE modes (`pkce: "plain"` or `"none"`, `code_challenge_method: "plain"` / `"none"`) instead of OAuth 2.1 `S256` |
+| 9 | `WILDCARD_SCOPES` | `high` | `config` | Overly broad OAuth scopes (`*`, `*:*`, `admin`, `root`, `all`, or `*:admin`) instead of least-privilege scopes |
+| 10 | `UNPINNED_NPX_STDIO` | `medium` | `config` | Stdio `npx -y <pkg>` or `@latest` invocations without an exact pinned `@version` (handles scoped `@org/pkg@x.y.z` packages) |
+
+---
+
+## Quick Start
+
+```bash
+git clone https://github.com/yibai2175-ai/mcp-security-audit
+cd mcp-security-audit
+
+# Run built-in self-test & full 16-test suite
+node bin/mcp-security-audit.mjs --self-test
+node test/selftest.mjs
+
+# Audit a clean Pack 06 v4.0-style tools/list payload (100/100 PASS, exit 0)
+node bin/mcp-security-audit.mjs examples/clean-pack06-tools.json
+
+# Audit a poisoned tools/list payload (FAIL, exit 1)
+node bin/mcp-security-audit.mjs examples/poisoned-tools.json
+
+# Audit an insecure .mcp.json config as JSON (FAIL, exit 1)
+node bin/mcp-security-audit.mjs examples/insecure-mcp-json.json --json
+
+# Pipe from stdin with custom score & severity gates
+cat examples/clean-pack06-tools.json | node bin/mcp-security-audit.mjs - --min-score 90 --fail-on medium
+```
+
+### Included Fixtures
+
+| Fixture | Type | Expected Result | Checks Demonstrated |
+| :--- | :--- | :---: | :--- |
+| [`examples/clean-pack06-tools.json`](examples/clean-pack06-tools.json) | `tools/list` | `100/100 PASS` | Clean reference with `readOnlyHint`, `destructiveHint`, and `dry_run` guards |
+| [`examples/poisoned-tools.json`](examples/poisoned-tools.json) | `tools/list` | `FAIL` (exit `1`) | `TOOL_POISONING_PHRASES`, `HIDDEN_HTML_OR_BASE64`, `MISSING_SAFETY_ANNOTATIONS`, `MISSING_DRY_RUN_GUARD` |
+| [`examples/insecure-mcp-json.json`](examples/insecure-mcp-json.json) | `.mcp.json` | `0/100 FAIL` (exit `1`) | `EMBEDDED_STATIC_SECRET`, `NON_HTTPS_ENDPOINT`, `SSRF_PRIVATE_HOST`, `PKCE_PLAIN_OR_NONE`, `WILDCARD_SCOPES`, `UNPINNED_NPX_STDIO` |
+
+> **Note:** Fixture secret examples use clearly synthetic demo strings so repositories stay safe and never trigger secret-scanning alerts; the auditor's regex engine detects real credential prefixes at runtime and redacts matched values in all reports.
+
+---
+
+## CLI Options
+
+| Flag | Default | Description |
+| :--- | :---: | :--- |
+| `--mode <auto\|tools\|config>` | `auto` | Force `tools/list` or `.mcp.json` inspection, or auto-detect (supports combined payloads) |
+| `--format <text\|json\|markdown>` | `text` | Choose output format (`markdown` works cleanly in `$GITHUB_STEP_SUMMARY`) |
+| `--json` | — | Alias for `--format json` |
+| `--min-score <0-100>` | `80` | Minimum passing score |
+| `--fail-on <high\|medium\|low\|none>` | `high` | Exit `1` if any finding meets or exceeds this severity |
+| `--list-checks` | — | Print all 10 security check IDs and exit `0` |
+| `--self-test` | — | Run built-in self-test suite and exit `0` |
+| `--version` | — | Print version (`1.0.0`) and exit `0` |
+
+Exit codes: `0` = PASS, `1` = FAIL (threshold/severity gate triggered), `2` = invalid arguments or JSON.
+
+---
+
+## ESM Library Usage
+
+```js
+import fs from 'node:fs';
+import { auditMcpPayload, formatReportText, redactSecrets } from './src/index.mjs';
+
+const payload = JSON.parse(fs.readFileSync('examples/clean-pack06-tools.json', 'utf8'));
+const report = auditMcpPayload(payload, { source: 'clean-pack06-tools.json', minScore: 90 });
+
+console.log(formatReportText(report));
+console.log(report.score, report.status, report.checksPassed); // 100 'PASS' 10
+```
+
+---
+
+## GitHub Action
+
+Drop [`action.yml`](action.yml) into your CI workflow to block poisoned tools or insecure `.mcp.json` changes on every pull request:
+
+```yaml
+name: MCP Security Audit
+on: [push, pull_request]
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: yibai2175-ai/mcp-security-audit@v1.0.0
+        with:
+          file: .mcp.json
+          mode: auto
+          min-score: '80'
+          fail-on: high
+```
+
+Outputs exposed: `score`, `status`, `checks-passed`, `findings-total`, `findings-high`, `findings-medium`, and `findings-low`. A full Markdown table is appended automatically to `$GITHUB_STEP_SUMMARY`.
+
+---
+
+## Free Tools, Production Templates & Implementation Sprint
+
+- **Free Browser Scanner (no install):** [MCP Security & Tool-Poisoning Scanner](https://yibai2175-ai.github.io/tools/mcp-security-scanner/)
+- **Live RFC 9728 / OAuth 2.1 Reference Server:** `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp`
+- **Pack 06 `v4.0` — 16 Production MCP Server Templates (48 tools, OAuth 2.1 + PKCE `S256` + `dry_run` guards):** [Get Pack 06 `v4.0` on Gumroad — `$19` with code `MCP19`](https://yibai4.gumroad.com/l/wzhtph)
+- **Done-For-You 48-Hour MCP Security & OAuth 2.1 Sprint (`$149`):** [Book the 48h Sprint on Gumroad](https://yibai4.gumroad.com/l/tzjabr)
+
+Related open-source tools by **Yibai Studio / ActionBridge Labs**:
+- [`mcp-rfc9728-probe`](https://github.com/yibai2175-ai/mcp-rfc9728-probe) — Probe live remote MCP servers for RFC 9728 Protected Resource Metadata, `401 WWW-Authenticate`, and PKCE `S256`.
+- [`openapi-to-mcp-ts`](https://github.com/yibai2175-ai/openapi-to-mcp-ts) — Convert OpenAPI 3.0/3.1 specs into MCP `tools.json`, Zod schemas, and a Streamable HTTP handler with `dry_run` guards.
+- [`mcp-oauth21-starter`](https://github.com/yibai2175-ai/mcp-oauth21-starter) — Minimal OAuth 2.1 + PKCE `S256` + RFC 9728 MCP starter template.
+
+---
+
+## License
+
+MIT © 2026 **Yibai Studio / ActionBridge Labs** (`yibai2175@gmail.com`)

@@ -1,0 +1,107 @@
+name: 'MCP Security Audit'
+description: 'Zero-dependency Node 22 audit of .mcp.json configs and MCP tools/list JSON payloads across 10 deterministic security checks.'
+author: 'Yibai Studio / ActionBridge Labs'
+branding:
+  icon: 'shield'
+  color: 'green'
+
+inputs:
+  file:
+    description: 'Path to .mcp.json config or MCP tools/list JSON file to audit'
+    required: true
+  mode:
+    description: 'Audit mode: auto, tools, or config'
+    required: false
+    default: 'auto'
+  min-score:
+    description: 'Minimum passing security score (0-100)'
+    required: false
+    default: '80'
+  fail-on:
+    description: 'Fail workflow if any finding meets/exceeds severity: high, medium, low, or none'
+    required: false
+    default: 'high'
+  node-version:
+    description: 'Node.js version to run the zero-dependency auditor'
+    required: false
+    default: '22'
+
+outputs:
+  score:
+    description: 'Security score from 0 to 100'
+    value: ${{ steps.audit.outputs.score }}
+  status:
+    description: 'Audit status (PASS or FAIL)'
+    value: ${{ steps.audit.outputs.status }}
+  checks-passed:
+    description: 'Number of checks passing out of 10'
+    value: ${{ steps.audit.outputs.checks-passed }}
+  findings-total:
+    description: 'Total findings detected'
+    value: ${{ steps.audit.outputs.findings-total }}
+  findings-high:
+    description: 'High severity findings count'
+    value: ${{ steps.audit.outputs.findings-high }}
+  findings-medium:
+    description: 'Medium severity findings count'
+    value: ${{ steps.audit.outputs.findings-medium }}
+  findings-low:
+    description: 'Low severity findings count'
+    value: ${{ steps.audit.outputs.findings-low }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Run MCP Security Audit
+      id: audit
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_FILE: ${{ inputs.file }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_MIN_SCORE: ${{ inputs.min-score }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        set -euo pipefail
+
+        set +e
+        REPORT="$(node "${ACTION_PATH}/bin/mcp-security-audit.mjs" "$INPUT_FILE" --mode "$INPUT_MODE" --min-score "$INPUT_MIN_SCORE" --fail-on "$INPUT_FAIL_ON" --json)"
+        AUDIT_EXIT=$?
+        set -e
+
+        node --input-type=module -e '
+          import fs from "node:fs";
+          import { pathToFileURL } from "node:url";
+          const { formatReportMarkdown } = await import(pathToFileURL(process.argv[2]).href);
+
+          const report = JSON.parse(process.argv[1]);
+          const outputPath = process.env.GITHUB_OUTPUT;
+          const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+
+          if (outputPath) {
+            const lines = [
+              `score=${report.score}`,
+              `status=${report.status}`,
+              `checks-passed=${report.checksPassed}`,
+              `findings-total=${report.counts.total}`,
+              `findings-high=${report.counts.high}`,
+              `findings-medium=${report.counts.medium}`,
+              `findings-low=${report.counts.low}`,
+            ];
+            fs.appendFileSync(outputPath, lines.join("\n") + "\n");
+          }
+
+          const md = formatReportMarkdown(report);
+          if (summaryPath) {
+            fs.appendFileSync(summaryPath, md + "\n");
+          } else {
+            process.stdout.write(md + "\n");
+          }
+        ' "$REPORT" "${ACTION_PATH}/src/index.mjs"
+
+        exit "$AUDIT_EXIT"

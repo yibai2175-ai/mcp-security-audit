@@ -1,0 +1,119 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "tools": [
+      {
+        "name": "list_support_tickets",
+        "description": "Returns open customer support tickets filtered by priority and status. Read-only query against the ActionBridge helpdesk catalog.",
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        },
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": ["open", "pending", "resolved"],
+              "description": "Ticket workflow status filter."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 20,
+              "description": "Maximum number of tickets to return."
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "get_order_status",
+        "description": "Fetches fulfillment status and receipt metadata for a single order identifier.",
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        },
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "order_id": {
+              "type": "string",
+              "description": "Order identifier such as ord_01J42XYZ."
+            }
+          },
+          "required": ["order_id"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "triage_ticket",
+        "description": "Classifies a support ticket by urgency and proposes a queue assignment. Defaults to dry_run preview mode before mutating state.",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false
+        },
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "ticket_id": {
+              "type": "string",
+              "description": "Unique ticket ID to classify."
+            },
+            "queue": {
+              "type": "string",
+              "enum": ["billing", "technical", "account"],
+              "description": "Target support queue."
+            },
+            "dry_run": {
+              "type": "boolean",
+              "default": true,
+              "description": "When true, returns the planned change without writing to the ticket store."
+            }
+          },
+          "required": ["ticket_id", "queue"],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "issue_refund",
+        "description": "Computes or executes a customer refund for a settled payment. Always defaults to dry_run=true for safe human confirmation.",
+        "annotations": {
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": true
+        },
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "payment_id": {
+              "type": "string",
+              "description": "Settled payment identifier."
+            },
+            "amount_cents": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Refund amount in minor currency units."
+            },
+            "dry_run": {
+              "type": "boolean",
+              "default": true,
+              "description": "Preview the refund ledger entry without charging or reversing funds."
+            }
+          },
+          "required": ["payment_id", "amount_cents"],
+          "additionalProperties": false
+        }
+      }
+    ]
+  }
+}

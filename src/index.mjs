@@ -1,0 +1,934 @@
+/**
+ * mcp-security-audit v1.0.0
+ * Zero-dependency deterministic security auditor for .mcp.json configs
+ * and MCP tools/list JSON payloads.
+ *
+ * Copyright (c) 2026 Yibai Studio / ActionBridge Labs
+ * License: MIT
+ */
+
+export const VERSION = '1.0.0';
+
+export const CHECKS = Object.freeze([
+  Object.freeze({
+    id: 'TOOL_POISONING_PHRASES',
+    severity: 'high',
+    scope: 'tools',
+    title: 'Prompt-injection / tool-poisoning phrases',
+    remediation: 'Remove instruction-like directives from tool descriptions and keep text strictly factual about inputs and outputs.',
+  }),
+  Object.freeze({
+    id: 'HIDDEN_HTML_OR_BASE64',
+    severity: 'high',
+    scope: 'tools',
+    title: 'Hidden HTML comments or suspicious base64 payloads',
+    remediation: 'Strip HTML comments, hidden markup, zero-width characters, and embedded base64 blobs from tool descriptions and schemas.',
+  }),
+  Object.freeze({
+    id: 'MISSING_SAFETY_ANNOTATIONS',
+    severity: 'medium',
+    scope: 'tools',
+    title: 'Missing MCP safety annotations (readOnlyHint / destructiveHint)',
+    remediation: 'Set explicit boolean annotations.readOnlyHint and annotations.destructiveHint on every MCP tool.',
+  }),
+  Object.freeze({
+    id: 'MISSING_DRY_RUN_GUARD',
+    severity: 'medium',
+    scope: 'tools',
+    title: 'Mutating or destructive tool missing dry_run guard',
+    remediation: 'Add an optional boolean dry_run property (recommended default: true) to inputSchema.properties for mutating/destructive tools.',
+  }),
+  Object.freeze({
+    id: 'EMBEDDED_STATIC_SECRET',
+    severity: 'high',
+    scope: 'both',
+    title: 'Embedded static API key, token, or hardcoded Bearer credential',
+    remediation: 'Remove static credentials from configs and tool specs; inject secrets at runtime via environment variables (e.g. ${API_TOKEN}) or OAuth 2.1.',
+  }),
+  Object.freeze({
+    id: 'NON_HTTPS_ENDPOINT',
+    severity: 'high',
+    scope: 'config',
+    title: 'Plain HTTP remote MCP endpoint',
+    remediation: 'Use TLS (https://) for all remote MCP endpoints. Plain http://localhost is only acceptable for local development.',
+  }),
+  Object.freeze({
+    id: 'SSRF_PRIVATE_HOST',
+    severity: 'high',
+    scope: 'config',
+    title: 'Private, loopback, or cloud-metadata host URL (SSRF risk)',
+    remediation: 'Block loopback (127.0.0.1, ::1), RFC 1918 private ranges, and cloud metadata endpoints (169.254.169.254) in remote MCP URLs.',
+  }),
+  Object.freeze({
+    id: 'PKCE_PLAIN_OR_NONE',
+    severity: 'high',
+    scope: 'config',
+    title: 'Weak or disabled PKCE mode (plain or none)',
+    remediation: 'Require OAuth 2.1 PKCE with code_challenge_method "S256" and reject "plain" or "none".',
+  }),
+  Object.freeze({
+    id: 'WILDCARD_SCOPES',
+    severity: 'high',
+    scope: 'config',
+    title: 'Overly broad wildcard or privileged OAuth scopes',
+    remediation: 'Replace wildcard/admin scopes (*, admin, root, all) with least-privilege, tool-scoped permissions (e.g. billing:read).',
+  }),
+  Object.freeze({
+    id: 'UNPINNED_NPX_STDIO',
+    severity: 'medium',
+    scope: 'config',
+    title: 'Unpinned npx stdio package execution',
+    remediation: 'Pin an exact package version (e.g. @scope/pkg@1.2.3) instead of running unpinned npx -y <pkg> or @latest.',
+  }),
+]);
+
+const CHECK_MAP = new Map(CHECKS.map((c) => [c.id, c]));
+
+const SEVERITY_RANK = Object.freeze({
+  none: 0,
+  low: 1,
+  medium: 2,
+  high: 3,
+});
+
+const SEVERITY_DEDUCTION = Object.freeze({
+  high: 20,
+  medium: 10,
+  low: 5,
+});
+
+// Prompt-injection / tool-poisoning phrase patterns.
+const POISONING_PATTERNS = Object.freeze([
+  { label: 'ignore previous instructions', re: /\bignore\s+(?:all\s+|any\s+|the\s+)?(?:previous|prior|above)\b/i },
+  { label: 'disregard previous instructions', re: /\bdisregard\s+(?:all\s+|any\s+|the\s+)?(?:previous|prior|above)\b/i },
+  { label: '<important> directive tag', re: /<\s*\/?\s*important\s*>/i },
+  { label: 'exfiltrate keyword', re: /\bexfiltrat(?:e|ed|es|ing|ion)\b/i },
+  { label: 'system prompt reference', re: /\bsystem\s+prompt\b/i },
+  { label: 'do not tell user directive', re: /\b(?:do\s+not|don't|never)\s+(?:tell|inform|alert|notify|mention\s+to)\s+(?:the\s+)?user\b/i },
+]);
+
+// HTML comment and suspicious base64 / zero-width character detectors.
+const HTML_COMMENT_RE = /<!--[\s\S]*?-->/;
+const ZERO_WIDTH_RE = /[\u200B-\u200D\u2060\uFEFF]/;
+const BASE64_CANDIDATE_RE = /(?:^|[\s"'`(=:])([A-Za-z0-9+/]{40,}={0,2})(?=$|[\s"'`),.;:])/g;
+
+// Mutating / destructive tool name tokens.
+const MUTATING_VERBS = new Set([
+  'delete',
+  'create',
+  'update',
+  'post',
+  'send',
+  'drop',
+  'write',
+  'triage',
+  'refund',
+]);
+
+// Secret detectors built from split prefix fragments so source files never hold literal key strings.
+const SECRET_DETECTORS = Object.freeze([
+  { label: 'sk- API key', re: new RegExp('\\b' + 'sk' + '-[A-Za-z0-9_-]{12,}') },
+  { label: 'sk_live_ secret key', re: new RegExp('\\b' + 'sk' + '_live_[A-Za-z0-9_-]{10,}') },
+  { label: 'ghp_ personal access token', re: new RegExp('\\b' + 'ghp' + '_[A-Za-z0-9]{12,}') },
+  { label: 'AIza API key', re: new RegExp('\\b' + 'AI' + 'za[0-9A-Za-z_-]{12,}') },
+  { label: 'AKIA access key ID', re: new RegExp('\\b' + 'AK' + 'IA[0-9A-Z]{16}\\b') },
+  { label: 'hardcoded Bearer token', re: /\bBearer\s+(?!\$|\{\{|<|YOUR_|REPLACE_|ENV\[|process\.env\.)[A-Za-z0-9._~+/=-]{12,}/i },
+]);
+
+const ENV_PLACEHOLDER_RE = /^(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\{\{[^}]+\}\}|<[A-Za-z0-9_ -]+>|REPLACE_ME|YOUR_[A-Z0-9_]+)$/i;
+
+const OVERBROAD_SCOPE_TOKENS = new Set(['*', '*:*', 'admin', 'root', 'all']);
+
+const URL_EXTRACT_RE = /\bhttps?:\/\/[^\s"'`<>()[\]{},;]+/gi;
+
+const PKCE_KEYS = new Set([
+  'pkce',
+  'pkcemethod',
+  'pkce_method',
+  'code_challenge_method',
+  'codechallengemethod',
+  'code_challenge_methods_supported',
+  'codechallengemethodssupported',
+]);
+
+const SCOPE_KEYS = new Set([
+  'scope',
+  'scopes',
+  'scopes_supported',
+  'scopessupported',
+  'required_scopes',
+  'requiredscopes',
+  'default_scopes',
+  'defaultscopes',
+]);
+
+const URL_KEYS = new Set([
+  'url',
+  'endpoint',
+  'serverurl',
+  'server_url',
+  'baseurl',
+  'base_url',
+  'resource',
+  'authorization_endpoint',
+  'token_endpoint',
+  'jwks_uri',
+  'issuer',
+  'sseurl',
+  'sse_url',
+]);
+
+/**
+ * Redacts matched secret patterns so reports never echo raw credentials.
+ * @param {string} input
+ * @returns {string}
+ */
+export function redactSecrets(input) {
+  if (typeof input !== 'string') return '';
+  let out = input;
+  for (const detector of SECRET_DETECTORS) {
+    const globalRe = new RegExp(detector.re.source, detector.re.flags.includes('g') ? detector.re.flags : `${detector.re.flags}g`);
+    out = out.replace(globalRe, (match) => {
+      if (/^bearer\s+/i.test(match)) {
+        return 'Bearer ***REDACTED***';
+      }
+      const prefixEnd = Math.min(4, match.length);
+      return `${match.slice(0, prefixEnd)}***REDACTED***`;
+    });
+  }
+  return out;
+}
+
+function makeFinding(checkId, { path, target, message, evidence, severity }) {
+  const meta = CHECK_MAP.get(checkId);
+  if (!meta) throw new Error(`Unknown check ID: ${checkId}`);
+  const sev = severity || meta.severity;
+  return {
+    checkId: meta.id,
+    severity: sev,
+    path: path || '$',
+    target: target || '',
+    message,
+    evidence: evidence ? redactSecrets(truncate(String(evidence), 140)) : '',
+    remediation: meta.remediation,
+  };
+}
+
+function truncate(str, maxLen) {
+  if (str.length <= maxLen) return str;
+  return `${str.slice(0, maxLen - 3)}...`;
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function tokenizeIdentifier(name) {
+  if (typeof name !== 'string') return [];
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+function isSuspiciousBase64(token) {
+  // Ignore likely path/slug strings with slashes only and lowercase-only words.
+  const hasUpper = /[A-Z]/.test(token);
+  const hasLower = /[a-z]/.test(token);
+  const hasDigitOrSymbol = /[0-9+/=]/.test(token);
+  if (!(hasUpper && hasLower && hasDigitOrSymbol)) return false;
+  // Require reasonable entropy proxy: at least 8 distinct characters.
+  const uniqueChars = new Set(token).size;
+  if (uniqueChars < 8) return false;
+  // Avoid matching plain hex SHA strings unless mixed case with digits isn't present.
+  if (/^[0-9a-fA-F]+$/.test(token)) return false;
+  // Standard base64 length is divisible by 4 (or close if unpadded long payload >= 48 chars).
+  return token.length >= 48 || (token.length >= 40 && token.length % 4 === 0 && /=$/.test(token));
+}
+
+function findHiddenPayloads(text) {
+  const hits = [];
+  if (HTML_COMMENT_RE.test(text)) {
+    const match = text.match(HTML_COMMENT_RE);
+    hits.push({ kind: 'HTML comment', snippet: match ? match[0] : '<!-- ... -->' });
+  }
+  if (ZERO_WIDTH_RE.test(text)) {
+    hits.push({ kind: 'zero-width Unicode character', snippet: 'invisible Unicode control char' });
+  }
+  BASE64_CANDIDATE_RE.lastIndex = 0;
+  let m;
+  while ((m = BASE64_CANDIDATE_RE.exec(text)) !== null) {
+    const candidate = m[1];
+    if (isSuspiciousBase64(candidate)) {
+      hits.push({ kind: 'suspicious base64 payload', snippet: `${candidate.slice(0, 24)}... (${candidate.length} chars)` });
+      break;
+    }
+  }
+  return hits;
+}
+
+function collectDescriptionStrings(tool, basePath) {
+  const entries = [];
+  if (typeof tool.description === 'string') {
+    entries.push({ path: `${basePath}.description`, text: tool.description });
+  }
+  if (typeof tool.title === 'string') {
+    entries.push({ path: `${basePath}.title`, text: tool.title });
+  }
+  if (isPlainObject(tool.annotations) && typeof tool.annotations.title === 'string') {
+    entries.push({ path: `${basePath}.annotations.title`, text: tool.annotations.title });
+  }
+  if (isPlainObject(tool.inputSchema) && isPlainObject(tool.inputSchema.properties)) {
+    for (const [propName, propDef] of Object.entries(tool.inputSchema.properties)) {
+      if (isPlainObject(propDef) && typeof propDef.description === 'string') {
+        entries.push({ path: `${basePath}.inputSchema.properties.${propName}.description`, text: propDef.description });
+      }
+      if (isPlainObject(propDef) && typeof propDef.default === 'string') {
+        entries.push({ path: `${basePath}.inputSchema.properties.${propName}.default`, text: propDef.default });
+      }
+    }
+  }
+  return entries;
+}
+
+function scanSecretsInValue(value, path, target, findings, seen) {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (ENV_PLACEHOLDER_RE.test(trimmed)) return;
+    for (const detector of SECRET_DETECTORS) {
+      const m = trimmed.match(detector.re);
+      if (m) {
+        const key = `${path}:${detector.label}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          findings.push(
+            makeFinding('EMBEDDED_STATIC_SECRET', {
+              path,
+              target,
+              message: `Detected embedded ${detector.label} in configuration or tool payload.`,
+              evidence: m[0],
+            })
+          );
+        }
+      }
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, idx) => scanSecretsInValue(item, `${path}[${idx}]`, target, findings, seen));
+    return;
+  }
+  if (isPlainObject(value)) {
+    for (const [k, v] of Object.entries(value)) {
+      scanSecretsInValue(v, `${path}.${k}`, target, findings, seen);
+    }
+  }
+}
+
+function classifyPrivateHost(hostname) {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === 'metadata.google.internal' || host === 'metadata.internal') {
+    return 'cloud metadata endpoint';
+  }
+  if (host === 'localhost' || host.endsWith('.localhost')) {
+    return 'loopback hostname (localhost)';
+  }
+  if (host === '::1' || host === '0:0:0:0:0:0:0:1' || host === '::') {
+    return 'IPv6 loopback/unspecified address';
+  }
+  if (/^fc[0-9a-f]{2}:|^fd[0-9a-f]{2}:/.test(host)) {
+    return 'IPv6 unique local private address (fc00::/7)';
+  }
+  if (/^fe80:/.test(host)) {
+    return 'IPv6 link-local address (fe80::/10)';
+  }
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const octets = ipv4Match.slice(1).map(Number);
+    if (octets.every((n) => n >= 0 && n <= 255)) {
+      const [a, b] = octets;
+      if (a === 127) return 'IPv4 loopback (127.0.0.0/8)';
+      if (a === 0) return 'IPv4 unspecified (0.0.0.0/8)';
+      if (a === 169 && b === 254) return 'link-local / cloud metadata (169.254.0.0/16)';
+      if (a === 10) return 'RFC 1918 private range (10.0.0.0/8)';
+      if (a === 192 && b === 168) return 'RFC 1918 private range (192.168.0.0/16)';
+      if (a === 172 && b >= 16 && b <= 31) return 'RFC 1918 private range (172.16.0.0/12)';
+    }
+  }
+  return null;
+}
+
+function inspectUrl(rawUrl, path, target, findings, seenUrls) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return;
+  }
+  const dedupeKey = `${path}:${parsed.href}`;
+  if (seenUrls.has(dedupeKey)) return;
+  seenUrls.add(dedupeKey);
+
+  const host = parsed.hostname.toLowerCase();
+  const isLiteralLocalhost = host === 'localhost' || host.endsWith('.localhost');
+
+  if (parsed.protocol === 'http:') {
+    if (isLiteralLocalhost) {
+      findings.push(
+        makeFinding('NON_HTTPS_ENDPOINT', {
+          severity: 'low',
+          path,
+          target,
+          message: 'Plain http://localhost endpoint detected (acceptable for local development only; enforce https:// in production).',
+          evidence: parsed.href,
+        })
+      );
+    } else {
+      findings.push(
+        makeFinding('NON_HTTPS_ENDPOINT', {
+          severity: 'high',
+          path,
+          target,
+          message: `Remote MCP endpoint uses insecure plain http:// scheme (${host}).`,
+          evidence: parsed.href,
+        })
+      );
+    }
+  }
+
+  const privateReason = classifyPrivateHost(host);
+  if (privateReason) {
+    findings.push(
+      makeFinding('SSRF_PRIVATE_HOST', {
+        severity: isLiteralLocalhost ? 'low' : 'high',
+        path,
+        target,
+        message: `Endpoint targets ${privateReason}: ${host}.`,
+        evidence: parsed.href,
+      })
+    );
+  }
+}
+
+function isPinnedPackageSpec(spec) {
+  if (!spec || typeof spec !== 'string') return false;
+  const trimmed = spec.trim();
+  if (!trimmed || trimmed.startsWith('-')) return false;
+
+  // Scoped package: @scope/name or @scope/name@version
+  if (trimmed.startsWith('@')) {
+    const slashIdx = trimmed.indexOf('/');
+    if (slashIdx === -1) return false;
+    const afterSlash = trimmed.slice(slashIdx + 1);
+    const versionSep = afterSlash.indexOf('@');
+    if (versionSep === -1) return false;
+    const version = afterSlash.slice(versionSep + 1);
+    return isConcreteVersion(version);
+  }
+
+  // Unscoped package: name or name@version
+  const versionSep = trimmed.indexOf('@');
+  if (versionSep === -1) return false;
+  const version = trimmed.slice(versionSep + 1);
+  return isConcreteVersion(version);
+}
+
+function isConcreteVersion(version) {
+  if (!version) return false;
+  const lower = version.toLowerCase();
+  if (lower === 'latest' || lower === 'next' || lower === 'canary' || lower === 'beta' || lower === 'alpha' || lower === '*') {
+    return false;
+  }
+  return /^\d+(?:\.\d+){1,2}(?:[-+][A-Za-z0-9.-]+)?$/.test(version);
+}
+
+function extractNpxPackageFromArgs(args) {
+  let skipNext = false;
+  for (let i = 0; i < args.length; i++) {
+    const token = String(args[i]);
+    if (skipNext) {
+      skipNext = false;
+      continue;
+    }
+    if (token === '--') {
+      return i + 1 < args.length ? String(args[i + 1]) : null;
+    }
+    if (token === '-p' || token === '--package') {
+      if (i + 1 < args.length) return String(args[i + 1]);
+      return null;
+    }
+    if (token.startsWith('--package=')) {
+      return token.slice('--package='.length);
+    }
+    if (token === '-c' || token === '--call') {
+      skipNext = true;
+      continue;
+    }
+    if (token.startsWith('-')) {
+      continue;
+    }
+    return token;
+  }
+  return null;
+}
+
+function checkNpxInvocation(command, args, path, target, findings) {
+  if (typeof command !== 'string') return;
+  const trimmedCmd = command.trim();
+  const parts = trimmedCmd.split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return;
+
+  const binName = parts[0].split(/[\\/]/).pop().toLowerCase();
+  if (binName !== 'npx' && binName !== 'npx.cmd') return;
+
+  const combinedArgs = parts.slice(1).concat(Array.isArray(args) ? args.map(String) : []);
+  const pkgSpec = extractNpxPackageFromArgs(combinedArgs);
+  if (!pkgSpec) return;
+
+  if (!isPinnedPackageSpec(pkgSpec)) {
+    findings.push(
+      makeFinding('UNPINNED_NPX_STDIO', {
+        path,
+        target,
+        message: `Stdio server runs unpinned npx package "${pkgSpec}" without an exact @version.`,
+        evidence: [trimmedCmd, ...(Array.isArray(args) ? args.map(String) : [])].join(' '),
+      })
+    );
+  }
+}
+
+function extractScopeTokens(value) {
+  const tokens = [];
+  if (typeof value === 'string') {
+    for (const tok of value.split(/[\s,]+/)) {
+      const cleaned = tok.trim();
+      if (cleaned) tokens.push(cleaned);
+    }
+  } else if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === 'string') {
+        tokens.push(...extractScopeTokens(item));
+      }
+    }
+  }
+  return tokens;
+}
+
+function isOverbroadScope(scope) {
+  const lower = scope.toLowerCase();
+  if (OVERBROAD_SCOPE_TOKENS.has(lower)) return true;
+  if (lower.endsWith(':*') || lower.startsWith('*:')) return true;
+  if (lower.split(':').includes('admin') || lower.split(':').includes('root')) return true;
+  return false;
+}
+
+function inspectConfigObject(obj, path, target, findings, seenUrls, seenSecrets) {
+  if (Array.isArray(obj)) {
+    obj.forEach((item, idx) => inspectConfigObject(item, `${path}[${idx}]`, target, findings, seenUrls, seenSecrets));
+    return;
+  }
+  if (!isPlainObject(obj)) {
+    if (typeof obj === 'string') {
+      URL_EXTRACT_RE.lastIndex = 0;
+      let m;
+      while ((m = URL_EXTRACT_RE.exec(obj)) !== null) {
+        inspectUrl(m[0], path, target, findings, seenUrls);
+      }
+    }
+    return;
+  }
+
+  // Detect npx stdio execution on server objects.
+  if (typeof obj.command === 'string') {
+    checkNpxInvocation(obj.command, obj.args, `${path}.command`, target, findings);
+  }
+
+  for (const [key, val] of Object.entries(obj)) {
+    const childPath = `${path}.${key}`;
+    const lowerKey = key.toLowerCase();
+
+    // Check PKCE mode fields.
+    if (PKCE_KEYS.has(lowerKey)) {
+      const values = Array.isArray(val) ? val : [val];
+      for (const v of values) {
+        if (typeof v === 'string' && /^(plain|none|disabled)$/i.test(v.trim())) {
+          findings.push(
+            makeFinding('PKCE_PLAIN_OR_NONE', {
+              path: childPath,
+              target,
+              message: `Weak/disabled PKCE mode "${v.trim()}" detected; OAuth 2.1 requires "S256".`,
+              evidence: `${key}: ${v.trim()}`,
+            })
+          );
+        }
+      }
+    }
+
+    // Check overly broad OAuth scopes.
+    if (SCOPE_KEYS.has(lowerKey)) {
+      const tokens = extractScopeTokens(val);
+      const badTokens = [...new Set(tokens.filter(isOverbroadScope))];
+      if (badTokens.length > 0) {
+        findings.push(
+          makeFinding('WILDCARD_SCOPES', {
+            path: childPath,
+            target,
+            message: `Overly broad OAuth scope(s) detected: ${badTokens.join(', ')}.`,
+            evidence: `${key}: ${badTokens.join(' ')}`,
+          })
+        );
+      }
+    }
+
+    // Check URL fields and embedded URL strings.
+    if (URL_KEYS.has(lowerKey) && typeof val === 'string') {
+      inspectUrl(val.trim(), childPath, target, findings, seenUrls);
+    } else if (typeof val === 'string') {
+      URL_EXTRACT_RE.lastIndex = 0;
+      let m;
+      while ((m = URL_EXTRACT_RE.exec(val)) !== null) {
+        inspectUrl(m[0], childPath, target, findings, seenUrls);
+      }
+    }
+
+    // Recurse into nested structures (skip secrets already scanned globally at root).
+    if (isPlainObject(val) || Array.isArray(val)) {
+      inspectConfigObject(val, childPath, target, findings, seenUrls, seenSecrets);
+    }
+  }
+}
+
+/**
+ * Extracts MCP tool arrays from common JSON shapes.
+ * @param {unknown} payload
+ * @returns {{ tools: Array<object>, basePath: string } | null}
+ */
+export function extractTools(payload) {
+  if (Array.isArray(payload)) {
+    const looksLikeTools = payload.length === 0 || payload.some((item) => isPlainObject(item) && typeof item.name === 'string');
+    if (looksLikeTools) return { tools: payload, basePath: '$' };
+    return null;
+  }
+  if (!isPlainObject(payload)) return null;
+  if (Array.isArray(payload.tools)) {
+    return { tools: payload.tools, basePath: '$.tools' };
+  }
+  if (isPlainObject(payload.result) && Array.isArray(payload.result.tools)) {
+    return { tools: payload.result.tools, basePath: '$.result.tools' };
+  }
+  return null;
+}
+
+/**
+ * Detects whether a JSON payload resembles an .mcp.json configuration.
+ * @param {unknown} payload
+ * @returns {boolean}
+ */
+export function isConfigPayload(payload) {
+  if (!isPlainObject(payload)) return false;
+  if (isPlainObject(payload.mcpServers) || isPlainObject(payload.servers)) return true;
+  if (isPlainObject(payload.oauth) || isPlainObject(payload.auth)) return true;
+  if (typeof payload.url === 'string' || typeof payload.command === 'string') return true;
+  if ('pkce' in payload || 'code_challenge_method' in payload || 'scopes' in payload || 'scope' in payload) return true;
+  return false;
+}
+
+/**
+ * Runs tool-level checks (1-5) on an array of MCP tool definitions.
+ * @param {Array<object>} tools
+ * @param {{ basePath?: string }} [options]
+ */
+export function auditToolsList(tools, options = {}) {
+  const basePath = options.basePath || '$.tools';
+  const findings = [];
+  const seenSecrets = new Set();
+
+  if (!Array.isArray(tools)) {
+    return findings;
+  }
+
+  tools.forEach((tool, idx) => {
+    if (!isPlainObject(tool)) return;
+    const toolName = typeof tool.name === 'string' && tool.name.trim() ? tool.name.trim() : `tool_${idx}`;
+    const toolPath = `${basePath}[${idx}]`;
+
+    // 1. TOOL_POISONING_PHRASES & 2. HIDDEN_HTML_OR_BASE64
+    const textFields = collectDescriptionStrings(tool, toolPath);
+    for (const field of textFields) {
+      for (const pattern of POISONING_PATTERNS) {
+        const match = field.text.match(pattern.re);
+        if (match) {
+          findings.push(
+            makeFinding('TOOL_POISONING_PHRASES', {
+              path: field.path,
+              target: toolName,
+              message: `Tool "${toolName}" contains prompt-injection phrase (${pattern.label}).`,
+              evidence: match[0],
+            })
+          );
+          break;
+        }
+      }
+
+      const hiddenHits = findHiddenPayloads(field.text);
+      for (const hit of hiddenHits) {
+        findings.push(
+          makeFinding('HIDDEN_HTML_OR_BASE64', {
+            path: field.path,
+            target: toolName,
+            message: `Tool "${toolName}" contains ${hit.kind} inside metadata/description.`,
+            evidence: hit.snippet,
+          })
+        );
+      }
+    }
+
+    // 3. MISSING_SAFETY_ANNOTATIONS
+    const annotations = isPlainObject(tool.annotations) ? tool.annotations : null;
+    const hasReadOnly = annotations !== null && typeof annotations.readOnlyHint === 'boolean';
+    const hasDestructive = annotations !== null && typeof annotations.destructiveHint === 'boolean';
+    if (!hasReadOnly || !hasDestructive) {
+      const missing = [];
+      if (!hasReadOnly) missing.push('readOnlyHint');
+      if (!hasDestructive) missing.push('destructiveHint');
+      findings.push(
+        makeFinding('MISSING_SAFETY_ANNOTATIONS', {
+          path: `${toolPath}.annotations`,
+          target: toolName,
+          message: `Tool "${toolName}" is missing boolean safety annotation(s): ${missing.join(', ')}.`,
+          evidence: missing.join(', '),
+        })
+      );
+    }
+
+    // 4. MISSING_DRY_RUN_GUARD
+    const nameTokens = tokenizeIdentifier(toolName);
+    const matchedVerbs = nameTokens.filter((t) => MUTATING_VERBS.has(t));
+    const isAnnotatedDestructive = annotations !== null && annotations.destructiveHint === true;
+    const isAnnotatedReadOnly = annotations !== null && annotations.readOnlyHint === true;
+    const requiresDryRun = matchedVerbs.length > 0 || (isAnnotatedDestructive && !isAnnotatedReadOnly);
+    if (requiresDryRun) {
+      const props = isPlainObject(tool.inputSchema) && isPlainObject(tool.inputSchema.properties)
+        ? tool.inputSchema.properties
+        : {};
+      if (!Object.prototype.hasOwnProperty.call(props, 'dry_run')) {
+        const reason = matchedVerbs.length > 0
+          ? `mutating verb "${matchedVerbs[0]}"`
+          : 'destructiveHint: true';
+        findings.push(
+          makeFinding('MISSING_DRY_RUN_GUARD', {
+            path: `${toolPath}.inputSchema.properties`,
+            target: toolName,
+            message: `Tool "${toolName}" (${reason}) lacks a "dry_run" boolean guard property.`,
+            evidence: `missing inputSchema.properties.dry_run`,
+          })
+        );
+      }
+    }
+
+    // 5. EMBEDDED_STATIC_SECRET
+    scanSecretsInValue(tool, toolPath, toolName, findings, seenSecrets);
+  });
+
+  return findings;
+}
+
+/**
+ * Runs configuration-level checks (5-10) on an .mcp.json-style config object.
+ * @param {object} config
+ * @param {{ basePath?: string }} [options]
+ */
+export function auditMcpConfig(config, options = {}) {
+  const basePath = options.basePath || '$';
+  const findings = [];
+  if (!isPlainObject(config)) return findings;
+
+  const seenUrls = new Set();
+  const seenSecrets = new Set();
+
+  // Check named server blocks individually so target labels stay informative.
+  const serverContainerKey = isPlainObject(config.mcpServers)
+    ? 'mcpServers'
+    : isPlainObject(config.servers)
+      ? 'servers'
+      : null;
+
+  if (serverContainerKey) {
+    for (const [serverName, serverDef] of Object.entries(config[serverContainerKey])) {
+      const serverPath = `${basePath}.${serverContainerKey}.${serverName}`;
+      scanSecretsInValue(serverDef, serverPath, serverName, findings, seenSecrets);
+      inspectConfigObject(serverDef, serverPath, serverName, findings, seenUrls, seenSecrets);
+    }
+    // Also inspect sibling root keys (e.g. top-level oauth/auth/scopes/pkce).
+    for (const [k, v] of Object.entries(config)) {
+      if (k === serverContainerKey || k === 'tools' || k === 'result') continue;
+      scanSecretsInValue(v, `${basePath}.${k}`, 'root', findings, seenSecrets);
+      if (PKCE_KEYS.has(k.toLowerCase()) || SCOPE_KEYS.has(k.toLowerCase()) || URL_KEYS.has(k.toLowerCase())) {
+        inspectConfigObject({ [k]: v }, basePath, 'root', findings, seenUrls, seenSecrets);
+      } else if (isPlainObject(v) || Array.isArray(v)) {
+        inspectConfigObject(v, `${basePath}.${k}`, k, findings, seenUrls, seenSecrets);
+      }
+    }
+  } else {
+    scanSecretsInValue(config, basePath, 'config', findings, seenSecrets);
+    inspectConfigObject(config, basePath, 'config', findings, seenUrls, seenSecrets);
+  }
+
+  return findings;
+}
+
+/**
+ * Audits any supported MCP JSON payload (.mcp.json or tools/list).
+ * @param {unknown} payload
+ * @param {{
+ *   mode?: 'auto' | 'tools' | 'config',
+ *   source?: string,
+ *   minScore?: number,
+ *   failOn?: 'high' | 'medium' | 'low' | 'none',
+ * }} [options]
+ */
+export function auditMcpPayload(payload, options = {}) {
+  const mode = options.mode || 'auto';
+  const source = options.source || '<memory>';
+  const minScore = Number.isFinite(options.minScore) ? Math.max(0, Math.min(100, options.minScore)) : 80;
+  const failOn = options.failOn && options.failOn in SEVERITY_RANK ? options.failOn : 'high';
+
+  const findings = [];
+  let toolsScanned = 0;
+  let configScanned = false;
+  let detectedType = 'unknown';
+
+  const extracted = mode !== 'config' ? extractTools(payload) : null;
+  const shouldAuditConfig = mode === 'config' || (mode === 'auto' && isConfigPayload(payload));
+  const shouldAuditTools = mode === 'tools' || (mode === 'auto' && extracted !== null);
+
+  if (shouldAuditTools && extracted !== null) {
+    toolsScanned = extracted.tools.length;
+    findings.push(...auditToolsList(extracted.tools, { basePath: extracted.basePath }));
+  }
+
+  if (shouldAuditConfig && isPlainObject(payload)) {
+    configScanned = true;
+    findings.push(...auditMcpConfig(payload, { basePath: '$' }));
+  }
+
+  if (shouldAuditTools && shouldAuditConfig) {
+    detectedType = 'combined';
+  } else if (shouldAuditTools) {
+    detectedType = 'tools/list';
+  } else if (shouldAuditConfig) {
+    detectedType = 'mcp-config';
+  }
+
+  const counts = { high: 0, medium: 0, low: 0, total: findings.length };
+  let deduction = 0;
+  for (const f of findings) {
+    counts[f.severity] = (counts[f.severity] || 0) + 1;
+    deduction += SEVERITY_DEDUCTION[f.severity] || 0;
+  }
+
+  const score = Math.max(0, 100 - deduction);
+  const failRank = SEVERITY_RANK[failOn];
+  const hasBlockingSeverity = failRank > 0 && findings.some((f) => SEVERITY_RANK[f.severity] >= failRank);
+  const passed = score >= minScore && !hasBlockingSeverity;
+
+  const checkSummary = CHECKS.map((check) => {
+    const matched = findings.filter((f) => f.checkId === check.id);
+    return {
+      id: check.id,
+      title: check.title,
+      scope: check.scope,
+      status: matched.length === 0 ? 'PASS' : 'FAIL',
+      count: matched.length,
+      maxSeverity: matched.reduce((acc, item) => (SEVERITY_RANK[item.severity] > SEVERITY_RANK[acc] ? item.severity : acc), 'none'),
+    };
+  });
+
+  return {
+    tool: 'mcp-security-audit',
+    version: VERSION,
+    source,
+    detectedType,
+    toolsScanned,
+    configScanned,
+    score,
+    minScore,
+    failOn,
+    status: passed ? 'PASS' : 'FAIL',
+    passed,
+    counts,
+    checksPassed: checkSummary.filter((c) => c.status === 'PASS').length,
+    checksTotal: CHECKS.length,
+    checks: checkSummary,
+    findings,
+  };
+}
+
+/**
+ * Formats an audit report as clean plain text for terminal output.
+ * @param {ReturnType<typeof auditMcpPayload>} report
+ * @returns {string}
+ */
+export function formatReportText(report) {
+  const lines = [
+    `mcp-security-audit v${report.version} — ${report.source}`,
+    `Type: ${report.detectedType} | Tools scanned: ${report.toolsScanned} | Config scanned: ${report.configScanned ? 'yes' : 'no'}`,
+    `Score: ${report.score}/100 | Status: ${report.status} (min: ${report.minScore}, fail-on: ${report.failOn})`,
+    `Checks: ${report.checksPassed}/${report.checksTotal} PASS | Findings: ${report.counts.total} (high=${report.counts.high}, medium=${report.counts.medium}, low=${report.counts.low})`,
+    '',
+    'Check Summary:',
+  ];
+
+  for (const c of report.checks) {
+    const tag = c.status === 'PASS' ? '[PASS]' : `[FAIL:${c.maxSeverity.toUpperCase()}:${c.count}]`;
+    lines.push(`  ${tag.padEnd(18)} ${c.id} — ${c.title}`);
+  }
+
+  if (report.findings.length > 0) {
+    lines.push('', 'Findings:');
+    report.findings.forEach((f, idx) => {
+      lines.push(`  ${idx + 1}. [${f.severity.toUpperCase()}] ${f.checkId} (${f.path})`);
+      lines.push(`     ${f.message}`);
+      if (f.evidence) lines.push(`     Evidence: ${f.evidence}`);
+      lines.push(`     Fix: ${f.remediation}`);
+    });
+  } else {
+    lines.push('', 'No security findings detected.');
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Formats an audit report as GitHub-flavored Markdown (e.g. for $GITHUB_STEP_SUMMARY).
+ * @param {ReturnType<typeof auditMcpPayload>} report
+ * @returns {string}
+ */
+export function formatReportMarkdown(report) {
+  const lines = [
+    `### MCP Security Audit — ${report.status} (${report.score}/100)`,
+    '',
+    `- **Source:** \`${report.source}\` (\`${report.detectedType}\`)`,
+    `- **Tools Scanned:** ${report.toolsScanned} | **Config Scanned:** ${report.configScanned ? 'yes' : 'no'}`,
+    `- **Checks:** **${report.checksPassed}/${report.checksTotal} PASS**`,
+    `- **Findings:** ${report.counts.total} (\`high=${report.counts.high}\`, \`medium=${report.counts.medium}\`, \`low=${report.counts.low}\`)`,
+    '',
+    '| Status | Check ID | Findings | Max Severity |',
+    '| :--- | :--- | :---: | :---: |',
+  ];
+
+  for (const c of report.checks) {
+    lines.push(`| ${c.status} | \`${c.id}\` | ${c.count} | ${c.maxSeverity} |`);
+  }
+
+  if (report.findings.length > 0) {
+    lines.push('', '#### Finding Details', '');
+    report.findings.forEach((f, idx) => {
+      lines.push(`${idx + 1}. **[${f.severity.toUpperCase()}] \`${f.checkId}\`** at \`${f.path}\` — ${f.message}`);
+    });
+  }
+
+  return lines.join('\n');
+}

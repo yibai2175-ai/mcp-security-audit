@@ -1,0 +1,35 @@
+{
+  "mcpServers": {
+    "legacy-billing-action": {
+      "url": "http://billing.internal.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer static_hardcoded_demo_token_not_a_real_secret_0000"
+      },
+      "oauth": {
+        "pkce": "plain",
+        "scopes": ["*", "admin", "billing:read"]
+      }
+    },
+    "cloud-metadata-proxy": {
+      "url": "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+      "oauth": {
+        "code_challenge_method": "none",
+        "scopes": ["root", "all"]
+      }
+    },
+    "private-lan-server": {
+      "url": "https://192.168.1.42:8443/mcp"
+    },
+    "local-dev-preview": {
+      "url": "http://localhost:3000/mcp"
+    },
+    "stdio-unpinned-fs": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
+    },
+    "stdio-latest-tag": {
+      "command": "npx",
+      "args": ["-y", "example-mcp-helper@latest"]
+    }
+  }
+}

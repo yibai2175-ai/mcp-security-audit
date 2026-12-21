@@ -1,0 +1,51 @@
+{
+  "name": "mcp-security-audit",
+  "version": "1.0.0",
+  "description": "Zero-dependency Node 22 CLI, ESM library & GitHub Action that deterministically audits .mcp.json configs and MCP tools/list JSON payloads across 10 security checks (tool poisoning, hidden HTML/base64, safety annotations, dry_run guards, static secrets, non-HTTPS, SSRF, PKCE, wildcard scopes, unpinned npx).",
+  "type": "module",
+  "license": "MIT",
+  "author": "Yibai Studio / ActionBridge Labs <yibai2175@gmail.com>",
+  "homepage": "https://github.com/yibai2175-ai/mcp-security-audit#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yibai2175-ai/mcp-security-audit.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yibai2175-ai/mcp-security-audit/issues"
+  },
+  "bin": {
+    "mcp-security-audit": "./bin/mcp-security-audit.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "examples/",
+    "test/",
+    "action.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node test/selftest.mjs",
+    "self-test": "node bin/mcp-security-audit.mjs --self-test",
+    "check": "node --check src/index.mjs && node --check bin/mcp-security-audit.mjs && node --check test/selftest.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "security",
+    "audit",
+    "tool-poisoning",
+    "ssrf",
+    "oauth21",
+    "rfc9728",
+    "nodejs",
+    "github-action"
+  ]
+}
