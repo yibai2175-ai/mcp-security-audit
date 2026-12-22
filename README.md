@@ -41,7 +41,7 @@ Zero-dependency **Node 22** CLI, ESM library, and **GitHub Action** that determi
 git clone https://github.com/yibai2175-ai/mcp-security-audit
 cd mcp-security-audit
 
-# Run built-in self-test & full 16-test suite
+# Run built-in self-test & full 19-test suite
 node bin/mcp-security-audit.mjs --self-test
 node test/selftest.mjs
 
@@ -204,8 +204,10 @@ Outputs exposed: `score`, `status`, `checks-passed`, `findings-total`, `findings
 ## Free Tools, Production Templates & Implementation Sprint
 
 - **Free Browser Scanner (no install):** [MCP Security & Tool-Poisoning Scanner (EN)](https://yibai2175-ai.github.io/tools/mcp-security-scanner/) · [Japanese Edition (JP)](https://yibai2175-ai.github.io/jp/tools/mcp-security-scanner/)
-- **Live RFC 9728 / OAuth 2.1 Reference Server (ActionBridge MCP — 12 tools):** `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp`
-- **Pack 06 — Production MCP & OAuth 2.1 Server Kit (PKCE `S256` + `dry_run` guards):** [Get Pack 06 on Gumroad — `$19` with code `MCP19`](https://yibai4.gumroad.com/l/wzhtph)
+- **Live RFC 9728 / OAuth 2.1 Reference Server (ActionBridge MCP — 18 `/mcp` tools):** `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp`
+- **Free Browser Generators (`27/27` EN/JP, incl. #23–#26):** [RFC 9728 PRM](https://yibai2175-ai.github.io/tools/rfc9728-prm-json-generator/) · [JWT `aud`/PKCE](https://yibai2175-ai.github.io/tools/mcp-jwt-aud-pkce-inspector/) · [`stdio`→HTTP](https://yibai2175-ai.github.io/tools/mcp-stdio-to-streamable-http-migrator/) · [307/308 & CORS Simulator](https://yibai2175-ai.github.io/tools/mcp-error-cors-redirect-simulator/)
+- **Pack 06 `v6.0` — Production MCP & OAuth 2.1 Server Kit (PKCE `S256` + `dry_run` guards):** [Get Pack 06 on Gumroad — `$19` with code `MCP19`](https://yibai4.gumroad.com/l/wzhtph) *(reg. `$29`)*
+- **All-Access Mega-Bundle `v6.4 Master` (`438` entries, `$135` value):** [Get Bundle `v6.4 Master` on Gumroad — `$45` with code `BUNDLE45`](https://yibai4.gumroad.com/l/hrtmnw) *(reg. `$59`)*
 - **Done-For-You 48-Hour MCP Security & OAuth 2.1 Sprint (`$149`):** [Book the 48h Sprint on Gumroad](https://yibai4.gumroad.com/l/tzjabr)
 
 Related open-source tools by **Yibai Studio / ActionBridge Labs**:
@@ -223,12 +225,13 @@ Test real Streamable HTTP MCP workflows and inspect live compliance findings acr
 
 | Resource | Link |
 | :--- | :--- |
-| **Live 12-Tool MCP Playground** (zero API key) | [actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground) |
+| **Live 5-Tab MCP Playground** (18 tools / 36 presets, zero API key) | [actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground) |
 | **52-Server 2026 Compliance Benchmark Report (EN)** | [yibai2175-ai.github.io/reports/mcp-2026-compliance-benchmark/](https://yibai2175-ai.github.io/reports/mcp-2026-compliance-benchmark/) |
 | **52-Server 2026 Compliance Benchmark Report (JP)** | [yibai2175-ai.github.io/jp/reports/mcp-2026-compliance-benchmark/](https://yibai2175-ai.github.io/jp/reports/mcp-2026-compliance-benchmark/) |
-| **Free CORS / HTTP 308 / RFC 9728 Middleware Generator** | [yibai2175-ai.github.io/tools/mcp-cors-308-middleware-generator/](https://yibai2175-ai.github.io/tools/mcp-cors-308-middleware-generator/) |
-| **Pack 06 — Production MCP & OAuth 2.1 Server Kit** | [yibai4.gumroad.com/l/wzhtph](https://yibai4.gumroad.com/l/wzhtph) |
-| **48h Done-For-You MCP Migration Sprint** | [yibai4.gumroad.com/l/tzjabr](https://yibai4.gumroad.com/l/tzjabr) |
+| **Free Browser Generators (#23–#26)** | [PRM Generator](https://yibai2175-ai.github.io/tools/rfc9728-prm-json-generator/) · [JWT/PKCE](https://yibai2175-ai.github.io/tools/mcp-jwt-aud-pkce-inspector/) · [`stdio`→HTTP](https://yibai2175-ai.github.io/tools/mcp-stdio-to-streamable-http-migrator/) · [307/308 Simulator](https://yibai2175-ai.github.io/tools/mcp-error-cors-redirect-simulator/) |
+| **Pack 06 `v6.0` — Production MCP & OAuth 2.1 Kit (`$19 w/ MCP19`)** | [yibai4.gumroad.com/l/wzhtph](https://yibai4.gumroad.com/l/wzhtph) |
+| **Bundle `v6.4 Master` (`438` entries, `$135 → $45 w/ BUNDLE45`)** | [yibai4.gumroad.com/l/hrtmnw](https://yibai4.gumroad.com/l/hrtmnw) |
+| **48h Done-For-You MCP Migration Sprint (`$149`)** | [yibai4.gumroad.com/l/tzjabr](https://yibai4.gumroad.com/l/tzjabr) |
 
 ---
 
