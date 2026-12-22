@@ -34,7 +34,7 @@ cd mcp-security-audit
 node bin/mcp-security-audit.mjs --self-test
 node test/selftest.mjs
 
-# Audit a clean Pack 06 v4.0-style tools/list payload (100/100 PASS, exit 0)
+# Audit a clean Pack 06-style tools/list payload (100/100 PASS, exit 0)
 node bin/mcp-security-audit.mjs examples/clean-pack06-tools.json
 
 # Audit a poisoned tools/list payload (FAIL, exit 1)
@@ -119,8 +119,8 @@ Outputs exposed: `score`, `status`, `checks-passed`, `findings-total`, `findings
 ## Free Tools, Production Templates & Implementation Sprint
 
 - **Free Browser Scanner (no install):** [MCP Security & Tool-Poisoning Scanner](https://yibai2175-ai.github.io/tools/mcp-security-scanner/)
-- **Live RFC 9728 / OAuth 2.1 Reference Server:** `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp`
-- **Pack 06 `v4.0` — 16 Production MCP Server Templates (48 tools, OAuth 2.1 + PKCE `S256` + `dry_run` guards):** [Get Pack 06 `v4.0` on Gumroad — `$19` with code `MCP19`](https://yibai4.gumroad.com/l/wzhtph)
+- **Live RFC 9728 / OAuth 2.1 Reference Server (ActionBridge MCP `v2.2.0` — 12 tools, 24-model `/lab v6.5`):** `https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp`
+- **Pack 06 `v6.0` — 22 Production MCP Server Templates (66 tools, OAuth 2.1 + PKCE `S256` + `dry_run` guards):** [Get Pack 06 `v6.0` on Gumroad — `$19` with code `MCP19`](https://yibai4.gumroad.com/l/wzhtph)
 - **Done-For-You 48-Hour MCP Security & OAuth 2.1 Sprint (`$149`):** [Book the 48h Sprint on Gumroad](https://yibai4.gumroad.com/l/tzjabr)
 
 Related open-source tools by **Yibai Studio / ActionBridge Labs**:
