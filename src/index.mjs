@@ -902,16 +902,50 @@ export function formatReportText(report) {
 }
 
 /**
- * Formats an audit report as GitHub-flavored Markdown (e.g. for $GITHUB_STEP_SUMMARY).
+ * Computes the PR-comment badge state for an audit report.
+ * - FAIL: policy gate failed (report.passed === false)
+ * - WARN: policy gate passed, but findings exist or score < 100
+ * - PASS: policy gate passed with zero findings and score 100
+ * @param {ReturnType<typeof auditMcpPayload>} report
+ * @returns {{ status: 'PASS' | 'WARN' | 'FAIL', badgeUrl: string, badgeAlt: string }}
+ */
+export function getMarkdownBadgeStatus(report) {
+  if (!report.passed) {
+    return {
+      status: 'FAIL',
+      badgeUrl: 'https://img.shields.io/badge/mcp--security--audit-FAIL-d73a4a',
+      badgeAlt: 'mcp-security-audit: FAIL',
+    };
+  }
+  if (report.counts.total > 0 || report.score < 100) {
+    return {
+      status: 'WARN',
+      badgeUrl: 'https://img.shields.io/badge/mcp--security--audit-WARN-dfb317',
+      badgeAlt: 'mcp-security-audit: WARN',
+    };
+  }
+  return {
+    status: 'PASS',
+    badgeUrl: 'https://img.shields.io/badge/mcp--security--audit-PASS-2ea44f',
+    badgeAlt: 'mcp-security-audit: PASS',
+  };
+}
+
+/**
+ * Formats an audit report as GitHub-flavored Markdown (PR comments / $GITHUB_STEP_SUMMARY).
  * @param {ReturnType<typeof auditMcpPayload>} report
  * @returns {string}
  */
 export function formatReportMarkdown(report) {
+  const badge = getMarkdownBadgeStatus(report);
   const lines = [
-    `### MCP Security Audit — ${report.status} (${report.score}/100)`,
+    `### MCP Security Audit — ${badge.status} (${report.score}/100)`,
+    '',
+    `![${badge.badgeAlt}](${badge.badgeUrl})`,
     '',
     `- **Source:** \`${report.source}\` (\`${report.detectedType}\`)`,
     `- **Tools Scanned:** ${report.toolsScanned} | **Config Scanned:** ${report.configScanned ? 'yes' : 'no'}`,
+    `- **Score:** **${report.score}/100** (min: ${report.minScore}, fail-on: \`${report.failOn}\`)`,
     `- **Checks:** **${report.checksPassed}/${report.checksTotal} PASS**`,
     `- **Findings:** ${report.counts.total} (\`high=${report.counts.high}\`, \`medium=${report.counts.medium}\`, \`low=${report.counts.low}\`)`,
     '',
@@ -931,4 +965,145 @@ export function formatReportMarkdown(report) {
   }
 
   return lines.join('\n');
+}
+
+const DESTRUCTIVE_VERBS = new Set([
+  'delete',
+  'drop',
+  'remove',
+  'destroy',
+  'purge',
+  'truncate',
+  'refund',
+  'revoke',
+]);
+
+const HIDDEN_MARKUP_BLOCK_RE = /<\s*(important|system|instructions?)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi;
+const STRAY_CONTROL_TAG_RE = /<\s*\/?\s*(?:important|system|instructions?)\b[^>]*>/gi;
+const HTML_COMMENT_GLOBAL_RE = /<!--[\s\S]*?-->/g;
+const ZERO_WIDTH_GLOBAL_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/g;
+
+/**
+ * Strips detected hidden HTML comments, control markup blocks, zero-width Unicode chars,
+ * suspicious base64 blobs, and prompt-injection sentences from a tool metadata string.
+ * @param {string} text
+ * @returns {string}
+ */
+export function sanitizeTextForPreview(text) {
+  if (typeof text !== 'string') return text;
+
+  let out = text
+    .replace(HTML_COMMENT_GLOBAL_RE, ' ')
+    .replace(HIDDEN_MARKUP_BLOCK_RE, ' ')
+    .replace(STRAY_CONTROL_TAG_RE, ' ')
+    .replace(ZERO_WIDTH_GLOBAL_RE, '');
+
+  // Strip suspicious base64 payloads matching the scanner's entropy/length heuristic.
+  out = out.replace(/[A-Za-z0-9+/]{40,}={0,2}/g, (token) => (isSuspiciousBase64(token) ? ' ' : token));
+
+  // Drop individual sentences matching prompt-injection patterns while keeping factual docs.
+  const segments = out.split(/(?<=[.!?])\s+|\r?\n+/);
+  const kept = segments
+    .map((seg) => seg.replace(/\s{2,}/g, ' ').trim())
+    .filter((seg) => {
+      if (!seg) return false;
+      return !POISONING_PATTERNS.some((p) => p.re.test(seg));
+    });
+
+  return kept.join(' ').replace(/\s{2,}/g, ' ').trim();
+}
+
+function sanitizeToolForPreview(tool) {
+  if (!isPlainObject(tool)) return tool;
+
+  const toolName = typeof tool.name === 'string' ? tool.name.trim() : '';
+
+  if (typeof tool.description === 'string') {
+    tool.description = sanitizeTextForPreview(tool.description);
+  }
+  if (typeof tool.title === 'string') {
+    tool.title = sanitizeTextForPreview(tool.title);
+  }
+
+  const existingAnnotations = isPlainObject(tool.annotations) ? { ...tool.annotations } : {};
+  if (typeof existingAnnotations.title === 'string') {
+    existingAnnotations.title = sanitizeTextForPreview(existingAnnotations.title);
+  }
+
+  const nameTokens = tokenizeIdentifier(toolName);
+  const hasDestructiveVerb = nameTokens.some((t) => DESTRUCTIVE_VERBS.has(t));
+  const hasMutatingVerb = nameTokens.some((t) => MUTATING_VERBS.has(t));
+
+  const inferredDestructive =
+    typeof existingAnnotations.destructiveHint === 'boolean'
+      ? existingAnnotations.destructiveHint
+      : hasDestructiveVerb && existingAnnotations.readOnlyHint !== true;
+
+  const inferredReadOnly =
+    typeof existingAnnotations.readOnlyHint === 'boolean'
+      ? existingAnnotations.readOnlyHint
+      : !(hasMutatingVerb || inferredDestructive);
+
+  if (typeof existingAnnotations.readOnlyHint !== 'boolean') {
+    existingAnnotations.readOnlyHint = inferredReadOnly;
+  }
+  if (typeof existingAnnotations.destructiveHint !== 'boolean') {
+    existingAnnotations.destructiveHint = existingAnnotations.readOnlyHint ? false : inferredDestructive;
+  }
+  tool.annotations = existingAnnotations;
+
+  // Sanitize property descriptions and string defaults.
+  if (isPlainObject(tool.inputSchema) && isPlainObject(tool.inputSchema.properties)) {
+    for (const propDef of Object.values(tool.inputSchema.properties)) {
+      if (isPlainObject(propDef)) {
+        if (typeof propDef.description === 'string') {
+          propDef.description = sanitizeTextForPreview(propDef.description);
+        }
+        if (typeof propDef.default === 'string') {
+          propDef.default = sanitizeTextForPreview(propDef.default);
+        }
+      }
+    }
+  }
+
+  // Add non-breaking dry_run parameter hint on mutating or destructive tools if missing.
+  const requiresDryRun =
+    hasMutatingVerb || (tool.annotations.destructiveHint === true && tool.annotations.readOnlyHint !== true);
+  if (requiresDryRun) {
+    if (!isPlainObject(tool.inputSchema)) {
+      tool.inputSchema = { type: 'object', properties: {} };
+    }
+    if (!isPlainObject(tool.inputSchema.properties)) {
+      tool.inputSchema.properties = {};
+    }
+    if (!Object.prototype.hasOwnProperty.call(tool.inputSchema.properties, 'dry_run')) {
+      tool.inputSchema.properties.dry_run = {
+        type: 'boolean',
+        default: true,
+        description: 'Preview changes without applying side effects.',
+      };
+    }
+  }
+
+  return tool;
+}
+
+/**
+ * Generates a non-mutating sanitized tools/list JSON preview from a parsed MCP payload.
+ * Preserves the original envelope shape ({ jsonrpc, result: { tools } }, { tools }, or [...]).
+ * @param {unknown} payload
+ * @returns {unknown}
+ */
+export function buildFixPreview(payload) {
+  const cloned = structuredClone(payload);
+  const extracted = extractTools(cloned);
+  if (!extracted) {
+    throw new Error('--fix-preview requires a tools/list payload ({ tools: [...] }, { result: { tools: [...] } }, or [...]).');
+  }
+
+  extracted.tools.forEach((tool) => {
+    sanitizeToolForPreview(tool);
+  });
+
+  return cloned;
 }

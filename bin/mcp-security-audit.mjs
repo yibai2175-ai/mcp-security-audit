@@ -13,6 +13,7 @@ import {
   auditMcpPayload,
   formatReportText,
   formatReportMarkdown,
+  buildFixPreview,
   redactSecrets,
 } from '../src/index.mjs';
 
@@ -25,7 +26,9 @@ Usage:
 Options:
   --mode <auto|tools|config>   Audit mode (default: auto)
   --format <text|json|markdown> Output format (default: text)
+  --markdown                   Alias for --format markdown (GitHub PR-comment report)
   --json                       Alias for --format json
+  --fix-preview                Output non-mutating sanitized tools/list JSON preview (does not edit source file)
   --min-score <0-100>          Minimum passing score (default: 80)
   --fail-on <high|medium|low|none>
                                Exit 1 if any finding meets/exceeds severity (default: high)
@@ -35,12 +38,13 @@ Options:
   -h, --help                   Show this help message
 
 Exit codes:
-  0  Audit passed
+  0  Audit passed (or --fix-preview succeeded)
   1  Audit failed (threshold or severity gate triggered)
-  2  Invalid arguments, unreadable input, or invalid JSON
+  2  Invalid arguments, unreadable input, unsupported --fix-preview payload, or invalid JSON
 
 Docs & Free Browser Scanner:
   https://yibai2175-ai.github.io/tools/mcp-security-scanner/
+  https://yibai2175-ai.github.io/jp/tools/mcp-security-scanner/
   https://github.com/yibai2175-ai/mcp-security-audit
 `;
 
@@ -49,12 +53,22 @@ function parseArgs(argv) {
     input: null,
     mode: 'auto',
     format: 'text',
+    formatExplicit: false,
+    fixPreview: false,
     minScore: 80,
     failOn: 'high',
     listChecks: false,
     selfTest: false,
     version: false,
     help: false,
+  };
+
+  const setFormat = (nextFormat) => {
+    if (opts.formatExplicit && opts.format !== nextFormat) {
+      throw new Error(`Conflicting output format flags: "${opts.format}" and "${nextFormat}".`);
+    }
+    opts.format = nextFormat;
+    opts.formatExplicit = true;
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -67,8 +81,12 @@ function parseArgs(argv) {
       opts.listChecks = true;
     } else if (arg === '--self-test') {
       opts.selfTest = true;
+    } else if (arg === '--fix-preview') {
+      opts.fixPreview = true;
+    } else if (arg === '--markdown') {
+      setFormat('markdown');
     } else if (arg === '--json') {
-      opts.format = 'json';
+      setFormat('json');
     } else if (arg === '--mode') {
       const val = argv[++i];
       if (!val || !['auto', 'tools', 'config'].includes(val)) {
@@ -80,7 +98,7 @@ function parseArgs(argv) {
       if (!val || !['text', 'json', 'markdown'].includes(val)) {
         throw new Error(`Invalid --format value: ${val || '(missing)'}. Use text, json, or markdown.`);
       }
-      opts.format = val;
+      setFormat(val);
     } else if (arg === '--min-score') {
       const raw = argv[++i];
       const num = Number(raw);
@@ -105,7 +123,7 @@ function parseArgs(argv) {
       if (!['text', 'json', 'markdown'].includes(val)) {
         throw new Error(`Invalid --format value: ${val}.`);
       }
-      opts.format = val;
+      setFormat(val);
     } else if (arg.startsWith('--min-score=')) {
       const raw = arg.slice('--min-score='.length);
       const num = Number(raw);
@@ -127,6 +145,10 @@ function parseArgs(argv) {
     } else {
       throw new Error(`Unknown option: ${arg}`);
     }
+  }
+
+  if (opts.fixPreview && opts.formatExplicit && opts.format !== 'json') {
+    throw new Error(`--fix-preview outputs JSON and cannot be combined with --format ${opts.format}.`);
   }
 
   return opts;
@@ -320,6 +342,17 @@ function main() {
   } catch (err) {
     process.stderr.write(`Error parsing JSON in "${input.source}": ${err.message}\n`);
     process.exit(2);
+  }
+
+  if (opts.fixPreview) {
+    try {
+      const preview = buildFixPreview(payload);
+      process.stdout.write(`${JSON.stringify(preview, null, 2)}\n`);
+      process.exit(0);
+    } catch (err) {
+      process.stderr.write(`Error: ${err.message}\n`);
+      process.exit(2);
+    }
   }
 
   const report = auditMcpPayload(payload, {
