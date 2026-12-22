@@ -1,9 +1,20 @@
 # mcp-security-audit
 
+[![CI](https://github.com/yibai2175-ai/mcp-security-audit/actions/workflows/ci.yml/badge.svg)](https://github.com/yibai2175-ai/mcp-security-audit/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Zero-dependency **Node 22** CLI, ESM library, and **GitHub Action** that deterministically audits `.mcp.json` configurations and MCP `tools/list` JSON payloads against **10 security checks** — catching tool poisoning, hidden HTML/base64 payloads, missing safety annotations, missing `dry_run` guards, embedded static secrets, plain `http://` endpoints, SSRF private/metadata hosts, weak PKCE modes, wildcard OAuth scopes, and unpinned `npx` stdio packages.
 
 > **Try it live in your browser (zero backend, zero install):**  
 > **[Free MCP Security & Tool-Poisoning Scanner](https://yibai2175-ai.github.io/tools/mcp-security-scanner/)** — paste your `tools/list` JSON or `.mcp.json` directly in the browser for an instant 10-check score and remediation report.
+
+---
+
+## Visual Preview & Case Study
+
+![Auditing Remote MCP Servers for Tool Poisoning, SSRF, and RFC 9728 Pitfalls](https://yibai2175-ai.github.io/assets/devto/fig_5333123.png)
+
+> **See how these checks ship in production:** [48h Stripe Custom GPT to OAuth 2.1 MCP Migration Case Study](https://yibai2175-ai.github.io/case-studies/stripe-gpt-to-mcp-48h/)
 
 ---
 
