@@ -57,7 +57,7 @@ export const CHECKS = Object.freeze([
     severity: 'high',
     scope: 'config',
     title: 'Private, loopback, or cloud-metadata host URL (SSRF risk)',
-    remediation: 'Block loopback (127.0.0.1, ::1), RFC 1918 private ranges, and cloud metadata endpoints (169.254.169.254) in remote MCP URLs.',
+    remediation: 'Block loopback (127.0.0.1, ::1), RFC 1918 private ranges, RFC 6598 CGNAT (100.64.0.0/10), IPv4-mapped/NAT64 IPv6 (::ffff:0:0/96, 64:ff9b::/96), IPv6 ULA/link-local (fc00::/7, fe80::/10), and cloud metadata endpoints (169.254.169.254) in remote MCP URLs.',
   }),
   Object.freeze({
     id: 'PKCE_PLAIN_OR_NONE',
@@ -375,34 +375,137 @@ function scanSecretsInValue(value, path, target, findings, seen) {
   }
 }
 
-function classifyPrivateHost(hostname) {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+function parseIpv4Octets(str) {
+  const match = str.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!match) return null;
+  const octets = match.slice(1).map(Number);
+  return octets.every((n) => n >= 0 && n <= 255) ? octets : null;
+}
+
+function classifyIpv4Octets(octets) {
+  const [a, b] = octets;
+  if (a === 127) return 'IPv4 loopback (127.0.0.0/8)';
+  if (a === 0) return 'IPv4 unspecified (0.0.0.0/8)';
+  if (a === 169 && b === 254) return 'link-local / cloud metadata (169.254.0.0/16)';
+  if (a === 100 && b >= 64 && b <= 127) return 'RFC 6598 CGNAT range (100.64.0.0/10)';
+  if (a === 10) return 'RFC 1918 private range (10.0.0.0/8)';
+  if (a === 192 && b === 168) return 'RFC 1918 private range (192.168.0.0/16)';
+  if (a === 172 && b >= 16 && b <= 31) return 'RFC 1918 private range (172.16.0.0/12)';
+  return null;
+}
+
+function parseIpv6Hextets(addr) {
+  const zoneIdx = addr.indexOf('%');
+  const cleaned = zoneIdx === -1 ? addr : addr.slice(0, zoneIdx);
+  if (!cleaned.includes(':')) return null;
+
+  const parts = cleaned.split('::');
+  if (parts.length > 2) return null;
+
+  const expandGroup = (side) => {
+    if (!side) return [];
+    const tokens = side.split(':');
+    const out = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.includes('.')) {
+        if (i !== tokens.length - 1) return null;
+        const octets = parseIpv4Octets(tok);
+        if (!octets) return null;
+        out.push(((octets[0] << 8) | octets[1]) >>> 0);
+        out.push(((octets[2] << 8) | octets[3]) >>> 0);
+      } else if (/^[0-9a-f]{1,4}$/i.test(tok)) {
+        out.push(parseInt(tok, 16));
+      } else {
+        return null;
+      }
+    }
+    return out;
+  };
+
+  const left = expandGroup(parts[0]);
+  if (left === null) return null;
+
+  if (parts.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+
+  const right = expandGroup(parts[1]);
+  if (right === null) return null;
+
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return null;
+
+  return [...left, ...new Array(missing).fill(0), ...right];
+}
+
+/**
+ * Classifies whether a hostname or IP literal targets a loopback, private,
+ * CGNAT, ULA, link-local, cloud-metadata, IPv4-mapped IPv6, or RFC 6052 NAT64
+ * address with a restricted embedded IPv4 destination.
+ * @param {string} hostname
+ * @returns {string | null}
+ */
+export function classifyPrivateHost(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
   if (host === 'metadata.google.internal' || host === 'metadata.internal') {
     return 'cloud metadata endpoint';
   }
   if (host === 'localhost' || host.endsWith('.localhost')) {
     return 'loopback hostname (localhost)';
   }
-  if (host === '::1' || host === '0:0:0:0:0:0:0:1' || host === '::') {
-    return 'IPv6 loopback/unspecified address';
+
+  const ipv4 = parseIpv4Octets(host);
+  if (ipv4) {
+    return classifyIpv4Octets(ipv4);
   }
-  if (/^fc[0-9a-f]{2}:|^fd[0-9a-f]{2}:/.test(host)) {
-    return 'IPv6 unique local private address (fc00::/7)';
-  }
-  if (/^fe80:/.test(host)) {
-    return 'IPv6 link-local address (fe80::/10)';
-  }
-  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (ipv4Match) {
-    const octets = ipv4Match.slice(1).map(Number);
-    if (octets.every((n) => n >= 0 && n <= 255)) {
-      const [a, b] = octets;
-      if (a === 127) return 'IPv4 loopback (127.0.0.0/8)';
-      if (a === 0) return 'IPv4 unspecified (0.0.0.0/8)';
-      if (a === 169 && b === 254) return 'link-local / cloud metadata (169.254.0.0/16)';
-      if (a === 10) return 'RFC 1918 private range (10.0.0.0/8)';
-      if (a === 192 && b === 168) return 'RFC 1918 private range (192.168.0.0/16)';
-      if (a === 172 && b >= 16 && b <= 31) return 'RFC 1918 private range (172.16.0.0/12)';
+
+  const hextets = parseIpv6Hextets(host);
+  if (hextets) {
+    const isAllZero = hextets.every((h) => h === 0);
+    const isLoopback = hextets.slice(0, 7).every((h) => h === 0) && hextets[7] === 1;
+    if (isAllZero || isLoopback) {
+      return 'IPv6 loopback/unspecified address';
+    }
+    if ((hextets[0] & 0xfe00) === 0xfc00) {
+      return 'IPv6 unique local private address (fc00::/7)';
+    }
+    if ((hextets[0] & 0xffc0) === 0xfe80) {
+      return 'IPv6 link-local address (fe80::/10)';
+    }
+    const embeddedIpv4 = [
+      (hextets[6] >>> 8) & 0xff,
+      hextets[6] & 0xff,
+      (hextets[7] >>> 8) & 0xff,
+      hextets[7] & 0xff,
+    ];
+    // IPv4-mapped IPv6 (::ffff:0:0/96) — handles both dotted and Node 22 hex-normalized forms.
+    const isIpv4Mapped =
+      hextets[0] === 0 &&
+      hextets[1] === 0 &&
+      hextets[2] === 0 &&
+      hextets[3] === 0 &&
+      hextets[4] === 0 &&
+      hextets[5] === 0xffff;
+    if (isIpv4Mapped) {
+      const reason = classifyIpv4Octets(embeddedIpv4);
+      if (reason) {
+        return `IPv4-mapped IPv6 (::ffff:0:0/96) targeting ${reason}`;
+      }
+    }
+    // RFC 6052 NAT64 well-known prefix (64:ff9b::/96) — handles both dotted and hex-normalized forms.
+    const isNat64 =
+      hextets[0] === 0x0064 &&
+      hextets[1] === 0xff9b &&
+      hextets[2] === 0 &&
+      hextets[3] === 0 &&
+      hextets[4] === 0 &&
+      hextets[5] === 0;
+    if (isNat64) {
+      const reason = classifyIpv4Octets(embeddedIpv4);
+      if (reason) {
+        return `RFC 6052 NAT64 IPv6 (64:ff9b::/96) targeting ${reason}`;
+      }
     }
   }
   return null;

@@ -14,6 +14,7 @@ import {
   CHECKS,
   ADVISORY_CHECKS,
   auditMcpPayload,
+  classifyPrivateHost,
   detectBuriedNormativeConstraints,
   formatReportText,
   formatReportMarkdown,
@@ -555,6 +556,169 @@ test('BURIED_NORMATIVE_CONSTRAINT flags buried safety directives while passing f
 
   const cliStrict = runCli(['-', '--fail-on', 'medium'], JSON.stringify(buriedPayload));
   assert.equal(cliStrict.status, 1);
+});
+
+test('SSRF_PRIVATE_HOST blocks RFC 6598 CGNAT (100.64.0.0/10) and spares boundary public IPs', () => {
+  const cgnatUrls = [
+    'https://100.64.0.0/mcp',
+    'https://100.64.0.1/mcp',
+    'https://100.100.100.200/mcp',
+    'https://100.127.255.254/mcp',
+  ];
+  for (const url of cgnatUrls) {
+    const r = auditMcpPayload({ mcpServers: { s: { url } } });
+    assert.ok(
+      r.findings.some((f) => f.checkId === 'SSRF_PRIVATE_HOST' && f.severity === 'high' && f.message.includes('RFC 6598')),
+      `Expected high RFC 6598 CGNAT SSRF finding for ${url}`
+    );
+  }
+
+  for (const url of ['https://100.63.255.254/mcp', 'https://100.128.0.1/mcp', 'https://1.1.1.1/mcp']) {
+    const r = auditMcpPayload({ mcpServers: { s: { url } } });
+    assert.equal(r.counts.total, 0, `Expected public IP ${url} to be spared`);
+  }
+});
+
+test('SSRF_PRIVATE_HOST blocks Node 22 hex-normalized IPv4-mapped IPv6 (::ffff:XXXX:YYYY) and spares [::ffff:101:101]', () => {
+  const mappedPrivate = [
+    'https://[::ffff:7f00:1]/mcp',      // 127.0.0.1
+    'https://[::ffff:a9fe:a9fe]/mcp',   // 169.254.169.254
+    'https://[::ffff:6440:1]/mcp',      // 100.64.0.1 (CGNAT)
+    'https://[::ffff:a00:1]/mcp',       // 10.0.0.1
+    'https://[::ffff:c0a8:101]/mcp',    // 192.168.1.1
+    'https://[::ffff:ac10:1]/mcp',      // 172.16.0.1
+  ];
+  for (const url of mappedPrivate) {
+    const r = auditMcpPayload({ mcpServers: { s: { url } } });
+    assert.ok(
+      r.findings.some((f) => f.checkId === 'SSRF_PRIVATE_HOST' && f.severity === 'high' && f.message.includes('IPv4-mapped IPv6')),
+      `Expected high IPv4-mapped IPv6 SSRF finding for ${url}`
+    );
+  }
+
+  const pub = auditMcpPayload({ mcpServers: { s: { url: 'https://[::ffff:101:101]/mcp' } } });
+  assert.equal(pub.counts.total, 0);
+});
+
+test('SSRF_PRIVATE_HOST handles dotted IPv4-mapped IPv6 in both URLs and direct classifyPrivateHost calls', () => {
+  const dottedPrivateUrls = [
+    'https://[::ffff:127.0.0.1]/mcp',
+    'https://[::ffff:169.254.169.254]/mcp',
+    'https://[::ffff:100.64.0.1]/mcp',
+    'https://[0:0:0:0:0:ffff:10.0.0.5]/mcp',
+  ];
+  for (const url of dottedPrivateUrls) {
+    const r = auditMcpPayload({ mcpServers: { s: { url } } });
+    assert.ok(
+      r.findings.some((f) => f.checkId === 'SSRF_PRIVATE_HOST' && f.severity === 'high'),
+      `Expected high SSRF finding for dotted mapped URL ${url}`
+    );
+  }
+
+  assert.match(classifyPrivateHost('::ffff:127.0.0.1') || '', /IPv4-mapped IPv6.*loopback/);
+  assert.match(classifyPrivateHost('0:0:0:0:0:ffff:100.64.0.1') || '', /IPv4-mapped IPv6.*RFC 6598/);
+  assert.equal(classifyPrivateHost('::ffff:1.1.1.1'), null);
+  assert.equal(classifyPrivateHost('[::ffff:100.63.255.254]'), null);
+});
+
+test('SSRF_PRIVATE_HOST blocks RFC 6052 NAT64 hex-normalized IPv6 (64:ff9b::XXXX:YYYY) and spares [64:ff9b::101:101]', () => {
+  const nat64Private = [
+    'https://[64:ff9b::7f00:1]/mcp',            // 127.0.0.1
+    'https://[64:ff9b::a9fe:a9fe]/mcp',         // 169.254.169.254
+    'https://[64:ff9b::647f:fffe]/mcp',         // 100.127.255.254 (CGNAT)
+    'https://[64:ff9b::c0a8:1]/mcp',            // 192.168.0.1
+    'https://[0064:ff9b:0:0:0:0:a00:1]/mcp',    // 10.0.0.1 expanded
+  ];
+  for (const url of nat64Private) {
+    const r = auditMcpPayload({ mcpServers: { s: { url } } });
+    assert.ok(
+      r.findings.some((f) => f.checkId === 'SSRF_PRIVATE_HOST' && f.severity === 'high' && f.message.includes('NAT64')),
+      `Expected high RFC 6052 NAT64 SSRF finding for ${url}`
+    );
+  }
+
+  const pub = auditMcpPayload({ mcpServers: { s: { url: 'https://[64:ff9b::101:101]/mcp' } } });
+  assert.equal(pub.counts.total, 0);
+});
+
+test('SSRF_PRIVATE_HOST handles dotted RFC 6052 NAT64 IPv6 in both URLs and direct classifyPrivateHost calls', () => {
+  const nat64DottedUrls = [
+    'https://[64:ff9b::127.0.0.1]/mcp',
+    'https://[64:ff9b::169.254.169.254]/mcp',
+    'https://[64:ff9b::100.64.0.1]/mcp',
+    'https://[64:ff9b::172.16.0.1]/mcp',
+  ];
+  for (const url of nat64DottedUrls) {
+    const r = auditMcpPayload({ mcpServers: { s: { url } } });
+    assert.ok(
+      r.findings.some((f) => f.checkId === 'SSRF_PRIVATE_HOST' && f.severity === 'high'),
+      `Expected high SSRF finding for dotted NAT64 URL ${url}`
+    );
+  }
+
+  assert.match(classifyPrivateHost('64:ff9b::169.254.169.254') || '', /RFC 6052 NAT64.*169\.254/);
+  assert.match(classifyPrivateHost('0064:ff9b::100.127.0.1') || '', /RFC 6052 NAT64.*RFC 6598/);
+  assert.equal(classifyPrivateHost('64:ff9b::1.1.1.1'), null);
+  assert.equal(classifyPrivateHost('[64:ff9b::100.128.0.1]'), null);
+});
+
+test('SSRF_PRIVATE_HOST blocks IPv6 ULA (fc00::/7) across full prefix range', () => {
+  const ulaHosts = [
+    'https://[fc00::1]/mcp',
+    'https://[fcff::1]/mcp',
+    'https://[fd00::1]/mcp',
+    'https://[fd12:3456:789a::1]/mcp',
+    'https://[fdff:ffff:ffff::1]/mcp',
+  ];
+  for (const url of ulaHosts) {
+    const r = auditMcpPayload({ mcpServers: { s: { url } } });
+    assert.ok(
+      r.findings.some((f) => f.checkId === 'SSRF_PRIVATE_HOST' && f.severity === 'high' && f.message.includes('fc00::/7')),
+      `Expected high IPv6 ULA SSRF finding for ${url}`
+    );
+  }
+
+  assert.equal(classifyPrivateHost('fbff::1'), null);
+  assert.equal(classifyPrivateHost('fe00::1'), null);
+});
+
+test('SSRF_PRIVATE_HOST blocks entire IPv6 link-local range (fe80::/10) including zone IDs', () => {
+  const linkLocalUrls = [
+    'https://[fe80::1]/mcp',
+    'https://[fe81::1]/mcp',
+    'https://[fe9f::1]/mcp',
+    'https://[febf:ffff::1]/mcp',
+  ];
+  for (const url of linkLocalUrls) {
+    const r = auditMcpPayload({ mcpServers: { s: { url } } });
+    assert.ok(
+      r.findings.some((f) => f.checkId === 'SSRF_PRIVATE_HOST' && f.severity === 'high' && f.message.includes('fe80::/10')),
+      `Expected high IPv6 link-local SSRF finding for ${url}`
+    );
+  }
+
+  assert.match(classifyPrivateHost('fe80::1%eth0') || '', /fe80::\/10/);
+  assert.equal(classifyPrivateHost('fec0::1'), null);
+  assert.equal(classifyPrivateHost('2606:4700:4700::1111'), null);
+});
+
+test('SSRF_PRIVATE_HOST spares required public IPv4 and IPv6 endpoints with 100/100 PASS', () => {
+  const publicEndpoints = [
+    'https://1.1.1.1/mcp',
+    'https://100.63.255.254/mcp',
+    'https://100.128.0.1/mcp',
+    'https://[::ffff:101:101]/mcp',
+    'https://[64:ff9b::101:101]/mcp',
+    'https://[::ffff:1.1.1.1]/mcp',
+    'https://[64:ff9b::1.1.1.1]/mcp',
+    'https://[2606:4700:4700::1111]/mcp',
+  ];
+  for (const url of publicEndpoints) {
+    const r = auditMcpPayload({ mcpServers: { pub: { url } } });
+    assert.equal(r.score, 100, `Expected score 100 for public endpoint ${url}, got ${r.score}`);
+    assert.equal(r.passed, true);
+    assert.equal(r.counts.total, 0, `Unexpected finding for public endpoint ${url}: ${JSON.stringify(r.findings)}`);
+  }
 });
 
 process.stdout.write(`\nALL ${passed} TESTS PASSED (exit 0).\n`);

@@ -28,7 +28,7 @@ Zero-dependency **Node 22** CLI, ESM library, and **GitHub Action** that determi
 | 4 | `MISSING_DRY_RUN_GUARD` | `medium` | `tools` | Mutating/destructive tool names (`delete`, `create`, `update`, `post`, `send`, `drop`, `write`, `triage`, `refund`) or `destructiveHint: true` tools lacking a `dry_run` property |
 | 5 | `EMBEDDED_STATIC_SECRET` | `high` | `both` | Hardcoded API keys/tokens (OpenAI/Anthropic/Stripe/GitHub/Google/AWS key prefixes and static `Bearer` tokens), with automatic value redaction in reports |
 | 6 | `NON_HTTPS_ENDPOINT` | `high` / `low` | `config` | Plain `http://` remote MCP URLs (`high`), with an explicit `low`-severity dev note for `http://localhost` |
-| 7 | `SSRF_PRIVATE_HOST` | `high` / `low` | `config` | Loopback, RFC 1918 private, and cloud-metadata hosts (`127.0.0.1`, `169.254.169.254`, `10.x`, `192.168.x`, `172.16-31.x`, `metadata.google.internal`, `::1`) |
+| 7 | `SSRF_PRIVATE_HOST` | `high` / `low` | `config` | Loopback, RFC 1918 private, RFC 6598 CGNAT (`100.64.0.0/10`), IPv4-mapped IPv6 (`::ffff:XXXX:YYYY` & dotted), RFC 6052 NAT64 (`64:ff9b::XXXX:YYYY` & dotted), IPv6 ULA (`fc00::/7`), IPv6 link-local (`fe80::/10`), and cloud-metadata hosts (`127.0.0.1`, `169.254.169.254`, `10.x`, `192.168.x`, `172.16-31.x`, `metadata.google.internal`, `::1`) while sparing public IPs |
 | 8 | `PKCE_PLAIN_OR_NONE` | `high` | `config` | Weak/disabled PKCE modes (`pkce: "plain"` or `"none"`, `code_challenge_method: "plain"` / `"none"`) instead of OAuth 2.1 `S256` |
 | 9 | `WILDCARD_SCOPES` | `high` | `config` | Overly broad OAuth scopes (`*`, `*:*`, `admin`, `root`, `all`, or `*:admin`) instead of least-privilege scopes |
 | 10 | `UNPINNED_NPX_STDIO` | `medium` | `config` | Stdio `npx -y <pkg>` or `@latest` invocations without an exact pinned `@version` (handles scoped `@org/pkg@x.y.z` packages) |
@@ -49,7 +49,7 @@ In addition to the 10 core checks above (kept unchanged in `CHECKS`, `checksPass
 git clone https://github.com/yibai2175-ai/mcp-security-audit
 cd mcp-security-audit
 
-# Run built-in self-test & full 20-test suite
+# Run built-in self-test & full 28-test suite
 node bin/mcp-security-audit.mjs --self-test
 node test/selftest.mjs
 
