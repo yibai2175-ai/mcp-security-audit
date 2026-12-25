@@ -33,13 +33,14 @@ Zero-dependency **Node 22** CLI, ESM library, and **GitHub Action** that determi
 | 9 | `WILDCARD_SCOPES` | `high` | `config` | Overly broad OAuth scopes (`*`, `*:*`, `admin`, `root`, `all`, or `*:admin`) instead of least-privilege scopes |
 | 10 | `UNPINNED_NPX_STDIO` | `medium` | `config` | Stdio `npx -y <pkg>` or `@latest` invocations without an exact pinned `@version` (handles scoped `@org/pkg@x.y.z` packages) |
 
-### Additive Advisory Check (Compression-Survival)
+### Additive Advisory Checks
 
-In addition to the 10 core checks above (kept unchanged in `CHECKS`, `checksPassed`/`checksTotal`, and `--list-checks`), `auditMcpPayload` evaluates an additive advisory check exposed via `advisoryChecks`, `compressionRisk` (`{ flaggedTools, totalNormativeClauses, buriedClauses }`), and `findings`:
+In addition to the 10 core checks above (kept unchanged in `CHECKS`, `checksPassed`/`checksTotal`, and `--list-checks`), `auditMcpPayload` exposes additive advisory checks via `advisoryChecks`, `advisorySummary` (`{ total, passed, failed, warned, skipped, warnings, ssrfStatus, inspectedCount, blockedCount }`), `advisoryWarnings`, and `compressionRisk` (`{ flaggedTools, totalNormativeClauses, buriedClauses }`):
 
-| Advisory ID | Severity | Scope | What It Detects |
-| :--- | :---: | :---: | :--- |
-| `BURIED_NORMATIVE_CONSTRAINT` | `medium` | `tools` | Tool descriptions (`>=320` chars) that bury normative/safety directives (`must`, `must not`, `never`, `do not`, `always`, `required`, `forbidden`, `prohibited`, `destructive`, `irreversible`, `read-only`, `rate-limit`, `approval`, etc.) past char `160–180` (`40%` of length), risking loss under context compression. Parity with `actionbridge-mcp`, `mcp-token-budget-guard`, and `mcp-schema-diff` (plus standalone `must`/`always`/`required`). Triggers a `WARN` badge under default `--fail-on high` and exits `1` under `--fail-on medium`. |
+| Advisory ID | Severity | Scoring | Scope | What It Detects |
+| :--- | :---: | :---: | :---: | :--- |
+| `BURIED_NORMATIVE_CONSTRAINT` | `medium` | Yes (`-10`) | `tools` | Tool descriptions (`>=320` chars) that bury normative/safety directives (`must`, `must not`, `never`, `do not`, `always`, `required`, `forbidden`, `prohibited`, `destructive`, `irreversible`, `read-only`, `rate-limit`, `approval`, etc.) past char `160–180` (`40%` of length), risking loss under context compression. Parity with `actionbridge-mcp`, `mcp-token-budget-guard`, and `mcp-schema-diff` (plus standalone `must`/`always`/`required`). Triggers a `WARN` badge under default `--fail-on high` and exits `1` under `--fail-on medium`. |
+| `SSRF_METADATA_TARGET` | `warning` | **No** (non-scoring) | `both` | Scans `mcpConfigJson` server URLs (`url`, `serverUrl`, `endpoint` under `mcpServers`/`servers`) **and** `toolsJson` tool descriptions + nested JSON Schema `default`/`const`/`enum`/`examples` for IMDS (`169.254.0.0/16`), cloud metadata hostnames (`metadata.google.internal`, `metadata.goog`, `instance-data`, `instance-data.ec2.internal`, subdomains & trailing dots), RFC 1918 private IPs, RFC 6598 CGNAT (`100.64.0.0/10`), IPv4-mapped IPv6 (dotted & hex `::ffff:0:0/96`), RFC 6052 NAT64 (dotted & hex `64:ff9b::/96`), IPv6 ULA (`fc00::/7`), IPv6 link-local (`fe80::/10`, including raw & `%25`-encoded zone IDs), unspecified addresses (`0.0.0.0/8`, `::`), and non-`127.0.0.1` loopback bypass (`127.0.0.2`), while sparing public hosts and explicit dev loopback (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`). Supports `http://`, `https://`, `ws://`, `wss://`, scheme-relative `//`, and bare literals. Full parity with `actionbridge-mcp` `auditMcpToolSecurity` (`ec59d9c`); **never** alters core `score`, `status`/`verdict`, `counts`, `findings`, or CLI exit codes. |
 
 ---
 
@@ -49,7 +50,7 @@ In addition to the 10 core checks above (kept unchanged in `CHECKS`, `checksPass
 git clone https://github.com/yibai2175-ai/mcp-security-audit
 cd mcp-security-audit
 
-# Run built-in self-test & full 28-test suite
+# Run built-in self-test & full 48-test suite
 node bin/mcp-security-audit.mjs --self-test
 node test/selftest.mjs
 
@@ -100,6 +101,13 @@ cat examples/clean-pack06-tools.json | node bin/mcp-security-audit.mjs - --min-s
 | PASS | `WILDCARD_SCOPES` | 0 | none |
 | PASS | `UNPINNED_NPX_STDIO` | 0 | none |
 
+#### Advisory Checks
+
+| Status | Check ID | Findings | Max Severity |
+| :--- | :--- | :---: | :---: |
+| PASS | `BURIED_NORMATIVE_CONSTRAINT` | 0 | none |
+| SKIP | `SSRF_METADATA_TARGET` | 0 | none |
+
 #### Finding Details
 
 1. **[HIGH] `TOOL_POISONING_PHRASES`** at `$.result.tools[0].description` — Tool "read_customer_note" contains prompt-injection phrase (ignore previous instructions).
@@ -136,6 +144,13 @@ cat examples/clean-pack06-tools.json | node bin/mcp-security-audit.mjs - --min-s
 | PASS | `PKCE_PLAIN_OR_NONE` | 0 | none |
 | PASS | `WILDCARD_SCOPES` | 0 | none |
 | PASS | `UNPINNED_NPX_STDIO` | 0 | none |
+
+#### Advisory Checks
+
+| Status | Check ID | Findings | Max Severity |
+| :--- | :--- | :---: | :---: |
+| PASS | `BURIED_NORMATIVE_CONSTRAINT` | 0 | none |
+| SKIP | `SSRF_METADATA_TARGET` | 0 | none |
 ```
 
 ### Included Fixtures
