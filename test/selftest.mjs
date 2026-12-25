@@ -12,7 +12,9 @@ import { fileURLToPath } from 'node:url';
 import {
   VERSION,
   CHECKS,
+  ADVISORY_CHECKS,
   auditMcpPayload,
+  detectBuriedNormativeConstraints,
   formatReportText,
   formatReportMarkdown,
   getMarkdownBadgeStatus,
@@ -457,6 +459,102 @@ test('sanitizeTextForPreview and buildFixPreview handle zero-width chars, bare a
 
   const fmtErr = runCli([path.join(EXAMPLES, 'poisoned-tools.json'), '--fix-preview', '--markdown']);
   assert.equal(fmtErr.status, 2);
+});
+
+test('BURIED_NORMATIVE_CONSTRAINT flags buried safety directives while passing front-loaded and concise descriptions', () => {
+  assert.deepEqual(ADVISORY_CHECKS.map((c) => c.id), ['BURIED_NORMATIVE_CONSTRAINT']);
+
+  const filler = 'Detailed multi-tenant enterprise workflow orchestration documentation and parameter semantics. '.repeat(4);
+
+  // Clean: front-loaded directive (<160 chars) in a verbose (>=320 chars) description.
+  const frontLoaded = auditMcpPayload({
+    tools: [
+      {
+        name: 'sync_records',
+        description: `NEVER overwrite existing production records; explicit approval is REQUIRED. ${filler}`,
+        annotations: { readOnlyHint: false, destructiveHint: false },
+        inputSchema: { type: 'object', properties: { dry_run: { type: 'boolean', default: true } } },
+      },
+    ],
+  });
+  assert.equal(frontLoaded.score, 100);
+  assert.equal(frontLoaded.passed, true);
+  assert.equal(frontLoaded.checksPassed, 10);
+  assert.equal(frontLoaded.findings.filter((f) => f.checkId === 'BURIED_NORMATIVE_CONSTRAINT').length, 0);
+  assert.equal(frontLoaded.advisoryChecks[0].status, 'PASS');
+  assert.equal(frontLoaded.compressionRisk.buriedClauses, 0);
+  assert.ok(frontLoaded.compressionRisk.totalNormativeClauses >= 2);
+
+  // Clean: concise description (<320 chars) containing normative safety directives.
+  const concise = auditMcpPayload({
+    tools: [
+      {
+        name: 'get_account',
+        description: 'Read-only account lookup. MUST be called with a valid tenant ID and DO NOT log PII.',
+        annotations: { readOnlyHint: true, destructiveHint: false },
+        inputSchema: { type: 'object', properties: { tenant_id: { type: 'string' } } },
+      },
+    ],
+  });
+  assert.equal(concise.score, 100);
+  assert.equal(concise.compressionRisk.buriedClauses, 0);
+
+  // Failing: each directive buried past char 240 in a >=320-char description.
+  const buriedClauses = ['MUST', 'NEVER', 'DO NOT', 'ALWAYS', 'REQUIRED', 'FORBIDDEN', 'MUST NOT'];
+  for (const clause of buriedClauses) {
+    const desc = `${filler}Safety rule: ${clause} violate tenant isolation boundaries.`;
+    assert.ok(desc.length >= 320 && desc.indexOf(clause) >= 240);
+    const hit = detectBuriedNormativeConstraints(desc);
+    assert.ok(hit.buried.length >= 1, `Expected buried match for directive "${clause}"`);
+  }
+
+  // Parity: directive buried past char 180 (before 240) in >=320-char description also triggers.
+  const pad185 = 'a'.repeat(185);
+  const tail150 = 'b'.repeat(150);
+  const parityRes = detectBuriedNormativeConstraints(`${pad185} never drop tables ${tail150}`);
+  assert.equal(parityRes.buried.length, 1);
+  assert.equal(parityRes.buryCutoff, 160);
+
+  // Full report integration: advisory surfaced as medium warning (PASS under default fail-on high, WARN badge in markdown, exit 1 under --fail-on medium).
+  const buriedPayload = {
+    tools: [
+      {
+        name: 'deploy_service',
+        description: `${filler}Production deployments MUST NOT proceed without approval and rollback verification is REQUIRED.`,
+        annotations: { readOnlyHint: false, destructiveHint: false },
+        inputSchema: { type: 'object', properties: { dry_run: { type: 'boolean', default: true } } },
+      },
+    ],
+  };
+  const report = auditMcpPayload(buriedPayload, { source: 'buried.json' });
+  assert.equal(report.checksPassed, 10);
+  assert.equal(report.score, 90);
+  assert.equal(report.passed, true);
+  assert.equal(report.counts.medium, 1);
+  assert.equal(report.counts.high, 0);
+  assert.equal(report.findings.length, 1);
+  assert.equal(report.findings[0].checkId, 'BURIED_NORMATIVE_CONSTRAINT');
+  assert.equal(report.findings[0].severity, 'medium');
+  assert.equal(report.advisoryChecks[0].id, 'BURIED_NORMATIVE_CONSTRAINT');
+  assert.equal(report.advisoryChecks[0].status, 'WARN');
+  assert.equal(report.compressionRisk.flaggedTools, 1);
+  assert.ok(report.compressionRisk.buriedClauses >= 2);
+  assert.equal(getMarkdownBadgeStatus(report).status, 'WARN');
+
+  const text = formatReportText(report);
+  assert.ok(text.includes('Advisory Checks (Compression-Survival):'));
+  assert.ok(text.includes('BURIED_NORMATIVE_CONSTRAINT'));
+
+  const md = formatReportMarkdown(report);
+  assert.ok(md.includes('#### Advisory Checks'));
+  assert.ok(md.includes('| WARN | `BURIED_NORMATIVE_CONSTRAINT` | 1 | medium |'));
+
+  const cliPass = runCli(['-', '--markdown'], JSON.stringify(buriedPayload));
+  assert.equal(cliPass.status, 0);
+  assert.ok(cliPass.stdout.includes('mcp-security-audit: WARN'));
+
+  const cliStrict = runCli(['-', '--fail-on', 'medium'], JSON.stringify(buriedPayload));
+  assert.equal(cliStrict.status, 1);
 });
 
 process.stdout.write(`\nALL ${passed} TESTS PASSED (exit 0).\n`);

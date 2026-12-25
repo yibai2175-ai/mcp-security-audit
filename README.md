@@ -33,6 +33,14 @@ Zero-dependency **Node 22** CLI, ESM library, and **GitHub Action** that determi
 | 9 | `WILDCARD_SCOPES` | `high` | `config` | Overly broad OAuth scopes (`*`, `*:*`, `admin`, `root`, `all`, or `*:admin`) instead of least-privilege scopes |
 | 10 | `UNPINNED_NPX_STDIO` | `medium` | `config` | Stdio `npx -y <pkg>` or `@latest` invocations without an exact pinned `@version` (handles scoped `@org/pkg@x.y.z` packages) |
 
+### Additive Advisory Check (Compression-Survival)
+
+In addition to the 10 core checks above (kept unchanged in `CHECKS`, `checksPassed`/`checksTotal`, and `--list-checks`), `auditMcpPayload` evaluates an additive advisory check exposed via `advisoryChecks`, `compressionRisk` (`{ flaggedTools, totalNormativeClauses, buriedClauses }`), and `findings`:
+
+| Advisory ID | Severity | Scope | What It Detects |
+| :--- | :---: | :---: | :--- |
+| `BURIED_NORMATIVE_CONSTRAINT` | `medium` | `tools` | Tool descriptions (`>=320` chars) that bury normative/safety directives (`must`, `must not`, `never`, `do not`, `always`, `required`, `forbidden`, `prohibited`, `destructive`, `irreversible`, `read-only`, `rate-limit`, `approval`, etc.) past char `160–180` (`40%` of length), risking loss under context compression. Parity with `actionbridge-mcp`, `mcp-token-budget-guard`, and `mcp-schema-diff` (plus standalone `must`/`always`/`required`). Triggers a `WARN` badge under default `--fail-on high` and exits `1` under `--fail-on medium`. |
+
 ---
 
 ## Quick Start
@@ -41,7 +49,7 @@ Zero-dependency **Node 22** CLI, ESM library, and **GitHub Action** that determi
 git clone https://github.com/yibai2175-ai/mcp-security-audit
 cd mcp-security-audit
 
-# Run built-in self-test & full 19-test suite
+# Run built-in self-test & full 20-test suite
 node bin/mcp-security-audit.mjs --self-test
 node test/selftest.mjs
 

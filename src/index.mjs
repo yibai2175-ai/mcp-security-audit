@@ -84,6 +84,25 @@ export const CHECKS = Object.freeze([
 
 const CHECK_MAP = new Map(CHECKS.map((c) => [c.id, c]));
 
+export const ADVISORY_CHECKS = Object.freeze([
+  Object.freeze({
+    id: 'BURIED_NORMATIVE_CONSTRAINT',
+    severity: 'medium',
+    scope: 'tools',
+    title: 'Normative safety constraint buried past char 160-180 (compression risk)',
+    remediation: 'Move normative/safety constraints into the first sentence (<160 chars) or enforce in server-side schema/policy.',
+  }),
+]);
+
+const ADVISORY_CHECK_MAP = new Map(ADVISORY_CHECKS.map((c) => [c.id, c]));
+
+/**
+ * Normative/safety clause regex matching actionbridge-mcp server.js,
+ * mcp-token-budget-guard, and mcp-schema-diff (plus standalone must/always/required).
+ */
+export const NORMATIVE_CLAUSE_RE =
+  /\b(?:must not|mustn't|must|do not|don't|never|always|required|only when|requires?\s+(?:explicit\s+(?:user\s+)?|user\s+)?(?:approval|confirm(?:ation)?|consent|auth(?:orization|entication)?)|rate[- ]limit(?:ed|ing|s)?|destructive|irreversible|read[- ]only|delete[sd]?|overwrite[sd]?|forbidden|prohibited)\b/gi;
+
 const SEVERITY_RANK = Object.freeze({
   none: 0,
   low: 1,
@@ -200,7 +219,7 @@ export function redactSecrets(input) {
 }
 
 function makeFinding(checkId, { path, target, message, evidence, severity }) {
-  const meta = CHECK_MAP.get(checkId);
+  const meta = CHECK_MAP.get(checkId) || ADVISORY_CHECK_MAP.get(checkId);
   if (!meta) throw new Error(`Unknown check ID: ${checkId}`);
   const sev = severity || meta.severity;
   return {
@@ -212,6 +231,35 @@ function makeFinding(checkId, { path, target, message, evidence, severity }) {
     evidence: evidence ? redactSecrets(truncate(String(evidence), 140)) : '',
     remediation: meta.remediation,
   };
+}
+
+/**
+ * Detect normative/safety clauses buried past char 160-180 (40% of length) in
+ * verbose tool descriptions (>=320 chars), matching actionbridge-mcp,
+ * mcp-token-budget-guard, and mcp-schema-diff parity.
+ * @param {string} description
+ * @returns {{ totalCount: number, buryCutoff: number, buried: Array<{ clause: string, index: number, percent: number }> }}
+ */
+export function detectBuriedNormativeConstraints(description) {
+  if (typeof description !== 'string' || description.length === 0) {
+    return { totalCount: 0, buryCutoff: 0, buried: [] };
+  }
+  const matches = [...description.matchAll(NORMATIVE_CLAUSE_RE)];
+  if (matches.length === 0) {
+    return { totalCount: 0, buryCutoff: 0, buried: [] };
+  }
+  if (description.length < 320) {
+    return { totalCount: matches.length, buryCutoff: 0, buried: [] };
+  }
+  const buryCutoff = Math.min(180, Math.max(160, Math.floor(description.length * 0.4)));
+  const buried = matches
+    .filter((m) => (m.index ?? 0) >= buryCutoff)
+    .map((m) => ({
+      clause: m[0].toLowerCase(),
+      index: m.index ?? buryCutoff,
+      percent: Math.round(((m.index ?? buryCutoff) / description.length) * 100),
+    }));
+  return { totalCount: matches.length, buryCutoff, buried };
 }
 
 function truncate(str, maxLen) {
@@ -730,6 +778,23 @@ export function auditToolsList(tools, options = {}) {
 
     // 5. EMBEDDED_STATIC_SECRET
     scanSecretsInValue(tool, toolPath, toolName, findings, seenSecrets);
+
+    // Advisory: BURIED_NORMATIVE_CONSTRAINT (compression-survival parity check)
+    if (typeof tool.description === 'string') {
+      const buriedInfo = detectBuriedNormativeConstraints(tool.description);
+      if (buriedInfo.buried.length > 0) {
+        const first = buriedInfo.buried[0];
+        const samples = [...new Set(buriedInfo.buried.map((b) => b.clause))].slice(0, 4).join(', ');
+        findings.push(
+          makeFinding('BURIED_NORMATIVE_CONSTRAINT', {
+            path: `${toolPath}.description`,
+            target: toolName,
+            message: `Verbose description (${tool.description.length} chars) buries ${buriedInfo.buried.length} normative/safety clause(s) (${samples}) past char ${buriedInfo.buryCutoff} (first at char ${first.index}, ${first.percent}%), risking loss under context compression.`,
+            evidence: `${samples} (char ${first.index}/${tool.description.length})`,
+          })
+        );
+      }
+    }
   });
 
   return findings;
@@ -834,6 +899,21 @@ export function auditMcpPayload(payload, options = {}) {
   const hasBlockingSeverity = failRank > 0 && findings.some((f) => SEVERITY_RANK[f.severity] >= failRank);
   const passed = score >= minScore && !hasBlockingSeverity;
 
+  let compressionFlaggedTools = 0;
+  let totalNormativeClauses = 0;
+  let buriedClauses = 0;
+  if (shouldAuditTools && extracted !== null) {
+    for (const tool of extracted.tools) {
+      if (!isPlainObject(tool) || typeof tool.description !== 'string') continue;
+      const info = detectBuriedNormativeConstraints(tool.description);
+      totalNormativeClauses += info.totalCount;
+      if (info.buried.length > 0) {
+        compressionFlaggedTools += 1;
+        buriedClauses += info.buried.length;
+      }
+    }
+  }
+
   const checkSummary = CHECKS.map((check) => {
     const matched = findings.filter((f) => f.checkId === check.id);
     return {
@@ -841,6 +921,19 @@ export function auditMcpPayload(payload, options = {}) {
       title: check.title,
       scope: check.scope,
       status: matched.length === 0 ? 'PASS' : 'FAIL',
+      count: matched.length,
+      maxSeverity: matched.reduce((acc, item) => (SEVERITY_RANK[item.severity] > SEVERITY_RANK[acc] ? item.severity : acc), 'none'),
+    };
+  });
+
+  const advisorySummary = ADVISORY_CHECKS.map((check) => {
+    const matched = findings.filter((f) => f.checkId === check.id);
+    return {
+      id: check.id,
+      title: check.title,
+      scope: check.scope,
+      severity: check.severity,
+      status: matched.length === 0 ? 'PASS' : 'WARN',
       count: matched.length,
       maxSeverity: matched.reduce((acc, item) => (SEVERITY_RANK[item.severity] > SEVERITY_RANK[acc] ? item.severity : acc), 'none'),
     };
@@ -862,6 +955,12 @@ export function auditMcpPayload(payload, options = {}) {
     checksPassed: checkSummary.filter((c) => c.status === 'PASS').length,
     checksTotal: CHECKS.length,
     checks: checkSummary,
+    advisoryChecks: advisorySummary,
+    compressionRisk: {
+      flaggedTools: compressionFlaggedTools,
+      totalNormativeClauses,
+      buriedClauses,
+    },
     findings,
   };
 }
@@ -884,6 +983,14 @@ export function formatReportText(report) {
   for (const c of report.checks) {
     const tag = c.status === 'PASS' ? '[PASS]' : `[FAIL:${c.maxSeverity.toUpperCase()}:${c.count}]`;
     lines.push(`  ${tag.padEnd(18)} ${c.id} — ${c.title}`);
+  }
+
+  if (Array.isArray(report.advisoryChecks) && report.advisoryChecks.length > 0) {
+    lines.push('', 'Advisory Checks (Compression-Survival):');
+    for (const c of report.advisoryChecks) {
+      const tag = c.status === 'PASS' ? '[PASS]' : `[WARN:${c.maxSeverity.toUpperCase()}:${c.count}]`;
+      lines.push(`  ${tag.padEnd(18)} ${c.id} — ${c.title}`);
+    }
   }
 
   if (report.findings.length > 0) {
@@ -955,6 +1062,13 @@ export function formatReportMarkdown(report) {
 
   for (const c of report.checks) {
     lines.push(`| ${c.status} | \`${c.id}\` | ${c.count} | ${c.maxSeverity} |`);
+  }
+
+  if (Array.isArray(report.advisoryChecks) && report.advisoryChecks.length > 0) {
+    lines.push('', '#### Advisory Checks', '', '| Status | Check ID | Findings | Max Severity |', '| :--- | :--- | :---: | :---: |');
+    for (const c of report.advisoryChecks) {
+      lines.push(`| ${c.status} | \`${c.id}\` | ${c.count} | ${c.maxSeverity} |`);
+    }
   }
 
   if (report.findings.length > 0) {
